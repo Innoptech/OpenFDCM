@@ -74,36 +74,65 @@ namespace openfdcm::matching
             return {extremum_coeffs(0,1), extremum_coeffs(1,1)};
         }
 
-        void propagateOrientation(Dt3CpuMap<float> &featuremap, float coeff) noexcept {
-            // Collect angles
+        void propagateOrientation(Dt3CpuMap<float> &featuremap, float coeff, BS::thread_pool* pool) {
+            if (featuremap.empty())
+                return;
+
             std::vector<float> angles;
+            std::vector<core::RawImage<float>*> features;
             angles.reserve(featuremap.size());
-            for (const auto &item: featuremap) {
+            features.reserve(featuremap.size());
+            for (auto &item: featuremap) {
                 angles.push_back(item.first);
+                features.push_back(&item.second);
             }
 
-            // Precompute constants
+            struct PropagationStep {
+                int source;
+                int destination;
+                float scaledAngle;
+            };
+
+            // Each pixel is independent in orientation space. Recording the steps once
+            // avoids repeated map lookups and lets each worker keep a column strip hot.
+            std::vector<PropagationStep> steps;
+            steps.reserve(4 * featuremap.size());
             const int m = static_cast<int>(featuremap.size());
             const int one_and_a_half_cycle_forward = static_cast<int>(std::ceil(1.5 * m));
             const int one_and_a_half_cycle_backward = -static_cast<int>(std::floor(1.5 * m));
 
-            auto propagate = [&](int start, int end, int step) {
+            auto recordSteps = [&](int start, int end, int step) {
                 for (int c = start; c != end; c += step) {
-                    int c1 = (m + ((c - step) % m)) % m;
-                    int c2 = (m + (c % m)) % m;
-
-                    const float angle1 = angles[c1];
-                    const float angle2 = angles[c2];
-
-                    const float h = std::abs(angle1 - angle2);
+                    const int c1 = (m + ((c - step) % m)) % m;
+                    const int c2 = (m + (c % m)) % m;
+                    const float h = std::abs(angles[c1] - angles[c2]);
                     const float min_h = std::min(h, std::abs(h - M_PIf));
+                    steps.push_back({c1, c2, coeff * min_h});
+                }
+            };
+            recordSteps(0, one_and_a_half_cycle_forward, 1);
+            recordSteps(m, one_and_a_half_cycle_backward, -1);
 
-                    featuremap[angle2] = featuremap[angle2].min(featuremap[angle1] + coeff * min_h);
+            const Eigen::Index rows = features.front()->rows();
+            auto propagateColumns = [&](Eigen::Index first, Eigen::Index last) {
+                const Eigen::Index count = last - first;
+                for (const auto& step : steps) {
+                    auto destination = features[step.destination]->block(0, first, rows, count);
+                    destination = destination.min(
+                            features[step.source]->block(0, first, rows, count) + step.scaledAngle);
                 }
             };
 
-            propagate(0, one_and_a_half_cycle_forward, 1);
-            propagate(m, one_and_a_half_cycle_backward, -1);
+            if (pool && features.front()->cols() > 0) {
+                pool->submit_blocks(Eigen::Index{0}, features.front()->cols(), propagateColumns,
+                                    4 * pool->get_thread_count()).get();
+            } else {
+                propagateColumns(0, features.front()->cols());
+            }
+        }
+
+        void propagateOrientation(Dt3CpuMap<float> &featuremap, float coeff) noexcept {
+            propagateOrientation(featuremap, coeff, nullptr);
         }
 
         SceneShift getSceneCenteredTranslation(core::LineArray const &scene, float scene_padding) noexcept {

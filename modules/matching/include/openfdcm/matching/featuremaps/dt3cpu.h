@@ -149,6 +149,12 @@ namespace openfdcm::matching {
          */
         void propagateOrientation(Dt3CpuMap<float> &featuremap, float coeff) noexcept;
 
+        /**
+         * @brief Parallel overload of orientation propagation. Each image column range
+         * is processed independently, preserving the original operation order per pixel.
+         */
+        void propagateOrientation(Dt3CpuMap<float> &featuremap, float coeff, BS::thread_pool* pool);
+
         template<typename Vec>
         inline Eigen::VectorXi vectorToEigenVector(const Vec &vec) noexcept {
             Eigen::VectorXi eigenVec(vec.size());
@@ -224,13 +230,24 @@ namespace openfdcm::matching {
         }
 
         // Step 4: Propagate orientation
-        detail::propagateOrientation(dt3map, params.dt3Coeff);
+        detail::propagateOrientation(dt3map, params.dt3Coeff, pool_ptr.get());
 
-        // Step 5: Line integral
+        // Step 5: Line integral (independent for each orientation)
+        std::vector<std::pair<float, core::RawImage<float>*>> features;
+        features.reserve(dt3map.size());
         for (auto &[lineAngle, feature] : dt3map)
-            core::lineIntegral(feature, lineAngle);
+            features.emplace_back(lineAngle, &feature);
 
-        return {dt3map, sceneShift.translation, sceneShift.sceneSize};
+        auto integrate = [&](size_t i) {
+            core::lineIntegral(*features[i].second, features[i].first);
+        };
+        if (pool_ptr)
+            pool_ptr->submit_loop(size_t{0}, features.size(), integrate).get();
+        else
+            for (size_t i{0}; i < features.size(); ++i)
+                integrate(i);
+
+        return {std::move(dt3map), sceneShift.translation, sceneShift.sceneSize};
     }
 } //namespace openfdcm::featuremaps
 #endif //OPENFDCM_FEATUREMAPS_DT3CPU_H

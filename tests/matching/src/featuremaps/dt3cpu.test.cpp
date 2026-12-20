@@ -27,6 +27,7 @@ SOFTWARE.
 #include "test-utils/utils.h"
 
 #include <iostream>
+#include <cstring>
 
 using namespace openfdcm::core;
 using namespace openfdcm::matching;
@@ -342,6 +343,32 @@ TEST_CASE("Dt3Cpu")
         // Validation:
         const auto& [lineAngle, feature] = *closestOrientation(featuremap.getDt3Map(), scene);
         REQUIRE(allClose(feature.row(int(feature.rows()/2)), Eigen::Array<float, 1, 13>{3,5,6,6,6,6,6,6,6,6,7,9,12}, 0.0, 1e-5));
+    }
+    SECTION("buildCpuFeaturemap: fixed-scene sequential and parallel value equality")
+    {
+        const LineArray scene{
+                {0, 8, 1, 7, 2, 6, 3, 5},
+                {0, 0, 6, 1, 1, 5, 2, 4},
+                {8, 0, 7, 2, 6, 3, 5, 4},
+                {6, 8, 1, 7, 5, 2, 4, 3}
+        };
+        const Dt3CpuParameters params{6, 5.f, 1.25f};
+        const Dt3Cpu expected = buildCpuFeaturemap(scene, params, nullptr);
+        const Dt3Cpu actual = buildCpuFeaturemap(scene, params, std::make_shared<BS::thread_pool>(3));
+
+        REQUIRE(allClose(expected.getSceneTranslation(), actual.getSceneTranslation()));
+        REQUIRE(allClose(expected.getFeatureSize(), actual.getFeatureSize()));
+        REQUIRE(expected.getDt3Map().size() == actual.getDt3Map().size());
+        auto expectedIt = expected.getDt3Map().begin();
+        auto actualIt = actual.getDt3Map().begin();
+        for (; expectedIt != expected.getDt3Map().end(); ++expectedIt, ++actualIt)
+        {
+            REQUIRE(expectedIt->first == actualIt->first);
+            REQUIRE(expectedIt->second.rows() == actualIt->second.rows());
+            REQUIRE(expectedIt->second.cols() == actualIt->second.cols());
+            REQUIRE(std::memcmp(expectedIt->second.data(), actualIt->second.data(),
+                                expectedIt->second.size() * sizeof(float)) == 0);
+        }
     }
 }
 

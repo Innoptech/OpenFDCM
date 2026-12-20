@@ -30,6 +30,31 @@ SOFTWARE.
 
 namespace openfdcm::core
 {
+    template<typename Derived>
+    static inline void _lineIntegralColumnPass(Eigen::DenseBase<Derived>& img, Point2 const& rastvec) noexcept
+    {
+        Eigen::Array<long, 2, 1> p0{0, 0};
+        if (rastvec.x() < 0)
+            p0.x() += img.cols() - 1;
+        if (rastvec.y() < 0)
+            p0.y() += img.rows() - 1;
+
+        Eigen::Index previous_p1x{p0.x()};
+        for (Eigen::Index i{1}; i < img.cols(); ++i)
+        {
+            Eigen::Array<Eigen::Index, 2, 1> const p1{
+                    p0.x() + i * Eigen::Index(rastvec.x()),
+                    static_cast<Eigen::Index>(std::round(i * rastvec.y())) -
+                            static_cast<Eigen::Index>(std::round((i - 1) * rastvec.y()))
+            };
+            Eigen::Index const y1 = std::max(p1.y(), Eigen::Index(0));
+            Eigen::Index const y2 = std::max(-p1.y(), Eigen::Index(0));
+            Eigen::Index const col_len = img.rows() - std::abs(p1.y());
+            img.block(y1, p1.x(), col_len, 1) += img.block(y2, previous_p1x, col_len, 1);
+            previous_p1x = p1.x();
+        }
+    }
+
 /**
  * @brief Perform the line integral of a greyscale image
  * @param img The input-output image
@@ -41,46 +66,46 @@ namespace openfdcm::core
         using T = typename Derived::Scalar;
         Point2 const& rastvec = rasterizeVector(Point2{std::cos(lineAngle), std::sin(lineAngle)});
 
+        if (std::abs(rastvec.x()) == 1)
+        {
+            _lineIntegralColumnPass(img, rastvec);
+            return;
+        }
+        if (std::abs(rastvec.y()) != 1)
+            return;
+
+        if (img.rows() == img.cols())
+        {
+            // Transposing swaps the row-wise problem into the contiguous column-wise
+            // one. In-place transposes avoid two full-image allocations and copies.
+            img.transposeInPlace();
+            _lineIntegralColumnPass(img, Point2{rastvec.y(), rastvec.x()});
+            img.transposeInPlace();
+            return;
+        }
+
         Eigen::Array<long, 2, 1> p0{0, 0};
         if (rastvec.x() < 0)
             p0.x() += img.cols() - 1;
         if (rastvec.y() < 0)
             p0.y() += img.rows() - 1;
 
-        if (std::abs(rastvec.x()) == 1)
+        Eigen::Array<T, -1, -1, Eigen::RowMajor> rowmaj_img = img;
+        Eigen::Index previous_p1y{p0.y()};
+        for (Eigen::Index i{1}; i < img.rows(); ++i)
         {
-            Eigen::Index previous_p1x{p0.x()};
-            for (Eigen::Index i{1}; i < img.cols(); ++i)
-            {
-                Eigen::Array<Eigen::Index, 2, 1> const p1{
-                        p0.x() + i * Eigen::Index(rastvec.x()),
-                        static_cast<Eigen::Index>(std::round(i * rastvec.y())) - static_cast<Eigen::Index>(std::round((i - 1) * rastvec.y()))
-                };
-                Eigen::Index const y1 = std::max(p1.y(), Eigen::Index(0));
-                Eigen::Index const y2 = std::max(-p1.y(), Eigen::Index(0));
-                Eigen::Index const col_len = img.rows() - std::abs(p1.y());
-                img.block(y1, p1.x(), col_len, 1) += img.block(y2, previous_p1x, col_len, 1);
-                previous_p1x = p1.x();
-            }
+            Eigen::Array<Eigen::Index, 2, 1> const p1{
+                    static_cast<Eigen::Index>(std::round(i * rastvec.x())) -
+                            static_cast<Eigen::Index>(std::round((i - 1) * rastvec.x())),
+                    p0.y() + i * Eigen::Index(rastvec.y())
+            };
+            Eigen::Index const x1 = std::max(p1.x(), Eigen::Index(0));
+            Eigen::Index const x2 = std::max(-p1.x(), Eigen::Index(0));
+            Eigen::Index const row_len = img.cols() - std::abs(p1.x());
+            rowmaj_img.block(p1.y(), x1, 1, row_len) += rowmaj_img.block(previous_p1y, x2, 1, row_len);
+            previous_p1y = p1.y();
         }
-        else if (std::abs(rastvec.y()) == 1)
-        {
-            Eigen::Array<T, -1, -1, Eigen::RowMajor> rowmaj_img = img;
-            Eigen::Index previous_p1y{p0.y()};
-            for (Eigen::Index i{1}; i < img.rows(); ++i)
-            {
-                Eigen::Array<Eigen::Index, 2, 1> const p1{
-                        static_cast<Eigen::Index>(std::round(i * rastvec.x())) - static_cast<Eigen::Index>(std::round((i - 1) * rastvec.x())),
-                        p0.y() + i * Eigen::Index(rastvec.y())
-                };
-                Eigen::Index const x1 = std::max(p1.x(), Eigen::Index(0));
-                Eigen::Index const x2 = std::max(-p1.x(), Eigen::Index(0));
-                Eigen::Index const row_len = img.cols() - std::abs(p1.x());
-                rowmaj_img.block(p1.y(), x1, 1, row_len) += rowmaj_img.block(previous_p1y, x2, 1, row_len);
-                previous_p1y = p1.y();
-            }
-            img = rowmaj_img;
-        }
+        img = rowmaj_img;
     }
 
     /**
@@ -125,6 +150,45 @@ namespace openfdcm::core
                 Eigen::Index const v_k = v[k];
                 Eigen::Index const q_ = q - v_k;
                 img(q, i) = img(v_k, i) + square_idx(std::abs(q_));
+            }
+        }
+    }
+
+    /**
+     * @brief Exact squared-distance pass for an image containing only zero seeds
+     * and the maximum-value sentinel. This avoids the general lower-envelope
+     * construction in the first distance-transform pass.
+     */
+    template<typename Derived>
+    static inline void _distanceTransformColumnPassL2Binary(Eigen::DenseBase<Derived>& img) noexcept {
+        using T = typename Derived::Scalar;
+        for (Eigen::Index i = 0; i < img.cols(); ++i) {
+            bool has_seed = false;
+            for (Eigen::Index q{0}; q < img.rows(); ++q) {
+                if (img(q, i) == T{0}) {
+                    has_seed = true;
+                    break;
+                }
+            }
+            // The general algorithm leaves an empty column at its maximum value.
+            if (!has_seed)
+                continue;
+
+            Eigen::Index distance = img.rows();
+            for (Eigen::Index q{0}; q < img.rows(); ++q) {
+                if (img(q, i) == T{0})
+                    distance = 0;
+                else
+                    ++distance;
+                img(q, i) = static_cast<T>(distance * distance);
+            }
+            distance = img.rows();
+            for (Eigen::Index q{img.rows() - 1}; q >= 0; --q) {
+                if (img(q, i) == T{0})
+                    distance = 0;
+                else
+                    ++distance;
+                img(q, i) = std::min(img(q, i), static_cast<T>(distance * distance));
             }
         }
     }
@@ -178,16 +242,36 @@ namespace openfdcm::core
         if constexpr (D == Distance::L1) {
             _distanceTransformColumnPassL1(colmaj_img);
             // Perform row pass (using the transpose of the column pass)
-            colmaj_img = colmaj_img.transpose().eval(); // transpose require eval to be actually computed
+            if (colmaj_img.rows() == colmaj_img.cols())
+                colmaj_img.transposeInPlace();
+            else
+                colmaj_img = colmaj_img.transpose().eval(); // transpose require eval to be actually computed
             _distanceTransformColumnPassL1(colmaj_img);
+            if (colmaj_img.rows() == colmaj_img.cols()) {
+                colmaj_img.transposeInPlace();
+                return colmaj_img;
+            }
             return colmaj_img.transpose();
         }
 
-        _distanceTransformColumnPassL2(colmaj_img);
+        _distanceTransformColumnPassL2Binary(colmaj_img);
         // Perform row pass (using the transpose of the column pass)
-        colmaj_img = colmaj_img.transpose().eval(); // transpose require eval to be actually computed
+        if (colmaj_img.rows() == colmaj_img.cols())
+            colmaj_img.transposeInPlace();
+        else
+            colmaj_img = colmaj_img.transpose().eval(); // transpose require eval to be actually computed
         _distanceTransformColumnPassL2(colmaj_img);
 
+        if (colmaj_img.rows() == colmaj_img.cols()) {
+            colmaj_img.transposeInPlace();
+            if constexpr (D == Distance::L2) {
+                // Eigen's contiguous vectorized square root differs by one ULP from
+                // the scalar evaluation used by the original transposed expression.
+                for (Eigen::Index i{0}; i < colmaj_img.size(); ++i)
+                    colmaj_img.data()[i] = std::sqrt(colmaj_img.data()[i]);
+            }
+            return colmaj_img;
+        }
         if constexpr (D == Distance::L2)
             return colmaj_img.transpose().sqrt();
         return colmaj_img.transpose();
