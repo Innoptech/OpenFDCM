@@ -177,6 +177,11 @@ namespace openfdcm::matching {
         return featuremap.prefersBatchedEvaluation();
     }
 
+    template<>
+    std::vector<std::vector<float>> evaluateInteger<Dt3Cpu>(
+            const Dt3Cpu& featuremap, const std::vector<core::LineArray>& templates,
+            const std::vector<std::vector<core::Point2>>& translations);
+
     /**
     * @brief Build the featuremap to perform the Fast Directional Chamfer Matching algorithm
     * @param scene The scene lines

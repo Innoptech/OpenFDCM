@@ -152,59 +152,90 @@ namespace openfdcm::matching
         return detail::minmaxTranslation(tmpl, align_vec, featuremap.getFeatureSize(), featuremap.getSceneTranslation());
     }
 
-    template<>
-    std::vector<std::vector<float>> evaluate(const Dt3Cpu& featuremap, const std::vector<core::LineArray>& templates,
-                                             const std::vector<std::vector<core::Point2>>& translations)
+    namespace
     {
-        const auto& dt3map = featuremap.getDt3Map();
-        std::vector<std::vector<float>> scores(templates.size());
-
-        // Preallocate Eigen structures
-        Eigen::Matrix<int, 2, 1> point1, point2;
-        for (size_t tmpl_idx = 0; tmpl_idx < templates.size(); ++tmpl_idx)
+        [[nodiscard]] float sampleBilinear(
+                const core::RawImage<float>& feature, const core::Point2& point) noexcept
         {
-            const auto& tmpl = templates[tmpl_idx];
-            const auto& tmpl_translations = translations[tmpl_idx];
-            scores[tmpl_idx].reserve(tmpl_translations.size());
+            const auto x = static_cast<Eigen::Index>(std::floor(point.x()));
+            const auto y = static_cast<Eigen::Index>(std::floor(point.y()));
+            const float xWeight = point.x() - static_cast<float>(x);
+            const float yWeight = point.y() - static_cast<float>(y);
+            if (xWeight == 0.f && yWeight == 0.f)
+                return feature(y, x);
 
-            // Identify the line closest orientations, preallocate vector
-            std::vector<Dt3CpuMap<float>::const_iterator> line_orientation_it(tmpl.cols());
-
-            for (long i = 0; i < tmpl.cols(); ++i)
-            {
-                const core::Line& line = core::getLine(tmpl, i);
-                line_orientation_it[i] = detail::closestOrientation(dt3map, line);
-            }
-
-            // Translate the template on the transformed scene
-            for (const auto& translation : tmpl_translations)
-            {
-                const core::LineArray& translatedTmpl = core::translate(tmpl, featuremap.getSceneTranslation() + translation);
-
-                // Preallocate score array
-                Eigen::VectorXf score_per_line(translatedTmpl.cols());
-
-                for (long i = 0; i < translatedTmpl.cols(); ++i)
-                {
-                    const core::Line& line = core::getLine(translatedTmpl, i);
-                    const auto& it = line_orientation_it[i];
-
-                    // Avoid casting inside the loop
-                    point1 = core::p1(line).template cast<int>();
-                    point2 = core::p2(line).template cast<int>();
-
-                    // Access feature data directly
-                    const auto& feature = it->second;
-                    float lookup_p1 = feature(point1.y(), point1.x());
-                    float lookup_p2 = feature(point2.y(), point2.x());
-
-                    // Calculate score per line
-                    score_per_line(i) = std::abs(lookup_p1 - lookup_p2);
-                }
-                scores[tmpl_idx].emplace_back(score_per_line.sum());
-            }
+            const Eigen::Index nextX = std::min(x + 1, feature.cols() - 1);
+            const Eigen::Index nextY = std::min(y + 1, feature.rows() - 1);
+            const float top = (1.f - xWeight) * feature(y, x) + xWeight * feature(y, nextX);
+            const float bottom = (1.f - xWeight) * feature(nextY, x) + xWeight * feature(nextY, nextX);
+            return (1.f - yWeight) * top + yWeight * bottom;
         }
-        return scores;
+
+        template<bool Bilinear>
+        [[nodiscard]] float sampleFeature(
+                const core::RawImage<float>& feature, const core::Point2& point) noexcept
+        {
+            if constexpr (Bilinear)
+                return sampleBilinear(feature, point);
+
+            const Eigen::Matrix<int, 2, 1> integerPoint = point.cast<int>();
+            return feature(integerPoint.y(), integerPoint.x());
+        }
+
+        template<bool Bilinear>
+        std::vector<std::vector<float>> evaluateImpl(
+                const Dt3Cpu& featuremap, const std::vector<core::LineArray>& templates,
+                const std::vector<std::vector<core::Point2>>& translations)
+        {
+            const auto& dt3map = featuremap.getDt3Map();
+            std::vector<std::vector<float>> scores(templates.size());
+            for (size_t tmpl_idx = 0; tmpl_idx < templates.size(); ++tmpl_idx)
+            {
+                const auto& tmpl = templates[tmpl_idx];
+                const auto& tmpl_translations = translations[tmpl_idx];
+                scores[tmpl_idx].reserve(tmpl_translations.size());
+
+                std::vector<Dt3CpuMap<float>::const_iterator> line_orientation_it(tmpl.cols());
+                for (long i = 0; i < tmpl.cols(); ++i)
+                {
+                    const core::Line& line = core::getLine(tmpl, i);
+                    line_orientation_it[i] = detail::closestOrientation(dt3map, line);
+                }
+
+                for (const auto& translation : tmpl_translations)
+                {
+                    const core::LineArray& translatedTmpl = core::translate(
+                            tmpl, featuremap.getSceneTranslation() + translation);
+                    Eigen::VectorXf score_per_line(translatedTmpl.cols());
+                    for (long i = 0; i < translatedTmpl.cols(); ++i)
+                    {
+                        const core::Line& line = core::getLine(translatedTmpl, i);
+                        const auto& feature = line_orientation_it[i]->second;
+                        const float lookup_p1 = sampleFeature<Bilinear>(feature, core::p1(line));
+                        const float lookup_p2 = sampleFeature<Bilinear>(feature, core::p2(line));
+                        score_per_line(i) = std::abs(lookup_p1 - lookup_p2);
+                    }
+                    scores[tmpl_idx].emplace_back(score_per_line.sum());
+                }
+            }
+            return scores;
+        }
+    }
+
+    template<>
+    std::vector<std::vector<float>> evaluate(
+            const Dt3Cpu& featuremap, const std::vector<core::LineArray>& templates,
+            const std::vector<std::vector<core::Point2>>& translations)
+    {
+        return evaluateImpl<true>(featuremap, templates, translations);
+    }
+
+    template<>
+    std::vector<std::vector<float>> evaluateInteger(
+            const Dt3Cpu& featuremap, const std::vector<core::LineArray>& templates,
+            const std::vector<std::vector<core::Point2>>& translations)
+    {
+        return evaluateImpl<false>(featuremap, templates, translations);
     }
 
 }

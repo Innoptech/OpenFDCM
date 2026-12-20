@@ -44,6 +44,25 @@ namespace openfdcm::matching
             float score{};
         };
 
+        struct PoseRefinementWorkspace
+        {
+            std::vector<core::LineArray> candidateTemplates;
+            std::vector<std::vector<core::Point2>> candidateTranslations;
+            std::vector<core::Mat23> candidateTransforms;
+            std::vector<std::size_t> candidateOwners;
+            std::vector<std::size_t> selectedIndices;
+            std::vector<core::LineArray> currentTemplates;
+            std::vector<core::Mat23> currentTransforms;
+            std::vector<float> currentScores;
+        };
+
+        /// Rescore all matches bilinearly, then refine the best four poses.
+        void refineMatchPoses(
+                const FeatureMap& featuremap,
+                const std::vector<core::LineArray>& templates,
+                std::vector<Match>& matches,
+                PoseRefinementWorkspace& workspace);
+
         /// Reusable host storage owned by a match strategy. Copying the strategy
         /// copies this storage, preserving value semantics and thread independence.
         struct ConsensusWorkspace
@@ -67,6 +86,7 @@ namespace openfdcm::matching
             std::vector<std::vector<core::Point2>> consensusTranslations;
             std::vector<std::size_t> consensusLineOffsets;
             std::vector<ConsensusCandidate> distinctCandidates;
+            PoseRefinementWorkspace refinement;
         };
 
         struct DefaultMatchAccess;

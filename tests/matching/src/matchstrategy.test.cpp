@@ -176,3 +176,31 @@ TEST_CASE("Consensus hypotheses are deterministic and scores equal direct DT3 ev
         REQUIRE(first[index].score == Catch::Approx(directScore).margin(1e-4));
     }
 }
+
+TEST_CASE("Local pose refinement is deterministic and non-regressing")
+{
+    const LineArray tmpl = tests::createLines(8, 12);
+    const Mat23 sceneTransform{{1.f, 0.f, 0.4f}, {0.f, 1.f, -0.3f}};
+    const LineArray scene = transform(tmpl, sceneTransform);
+    const FeatureMap featureMap = buildCpuFeaturemap(
+            scene, Dt3CpuParameters{30, 5.f, 2.2f}, nullptr);
+    const Mat23 initialTransform{{1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}};
+    const LineArray initialTemplate = transform(tmpl, initialTransform);
+    const float initialScore = evaluate(
+            featureMap, {initialTemplate}, {{{0.f, 0.f}}}).at(0).at(0);
+
+    std::vector<Match> first;
+    first.emplace_back(0, initialScore, initialTransform);
+    std::vector<Match> second = first;
+    detail::PoseRefinementWorkspace workspace;
+    detail::refineMatchPoses(featureMap, {tmpl}, first, workspace);
+    detail::refineMatchPoses(featureMap, {tmpl}, second, workspace);
+
+    REQUIRE(first.front().score < initialScore);
+    REQUIRE(first.front().score == second.front().score);
+    REQUIRE(first.front().transform == second.front().transform);
+    const LineArray refinedTemplate = transform(tmpl, first.front().transform);
+    const float directScore = evaluate(
+            featureMap, {refinedTemplate}, {{{0.f, 0.f}}}).at(0).at(0);
+    REQUIRE(first.front().score == Catch::Approx(directScore).margin(1e-4));
+}

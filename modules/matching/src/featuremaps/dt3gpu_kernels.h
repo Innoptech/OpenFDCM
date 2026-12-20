@@ -96,6 +96,16 @@ namespace openfdcm::matching::detail
             const GpuEvaluationCandidate* candidates,
             std::size_t candidateCount,
             float* scores);
+
+    void gpuEvaluateBilinear(
+            const float* featuremap,
+            std::size_t imageSize,
+            int width,
+            int height,
+            const GpuEvaluationLine* lines,
+            const GpuEvaluationCandidate* candidates,
+            std::size_t candidateCount,
+            float* scores);
 }
 
 #endif // OPENFDCM_DT3GPU_KERNELS_H

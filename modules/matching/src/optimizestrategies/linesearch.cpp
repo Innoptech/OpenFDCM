@@ -164,7 +164,7 @@ namespace openfdcm::matching::detail
             if (!state.valid)
                 return;
 
-            const float initialScore = evaluate(
+            const float initialScore = evaluateInteger(
                     featuremap, {templates[templateIndex]}, {{core::Point2{0.f, 0.f}}})[0][0];
             recordInitialScore(state, initialScore);
 
@@ -175,7 +175,7 @@ namespace openfdcm::matching::detail
                 {
                     prepareTranslations(
                             state, direction, options, state.candidateTranslations);
-                    const auto candidateScores = evaluate(
+                    const auto candidateScores = evaluateInteger(
                             featuremap, {templates[templateIndex]}, {state.candidateTranslations})[0];
                     if (!consumeScores(
                                 state, direction, options,
@@ -276,7 +276,7 @@ namespace openfdcm::matching::detail
                 return result;
 
             prepareInitialBatch(workspace.validIndices, templates, workspace);
-            const auto initialScores = evaluate(
+            const auto initialScores = evaluateInteger(
                     featuremap, workspace.batchTemplates, workspace.batchTranslations);
             for (std::size_t batchIndex = 0; batchIndex < workspace.validIndices.size(); ++batchIndex)
             {
@@ -300,7 +300,7 @@ namespace openfdcm::matching::detail
                 {
                     prepareDirectionBatch(
                             workspace.activeIndices, direction, options, templates, workspace);
-                    const auto batchScores = evaluate(
+                    const auto batchScores = evaluateInteger(
                             featuremap, workspace.batchTemplates, workspace.batchTranslations);
 
                     workspace.nextActiveIndices.clear();

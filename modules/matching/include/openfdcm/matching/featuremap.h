@@ -52,6 +52,20 @@ namespace openfdcm::matching {
                                              const std::vector<std::vector<core::Point2>>& translations);
 
     /**
+     * @brief Evaluate with the original integer-pixel endpoint sampling
+     *
+     * DT3 feature maps specialize this as the discrete reference for evaluate().
+     * Third-party maps retain their existing evaluate() behavior by default.
+     */
+    template<IsFeatureMapInstance T>
+    std::vector<std::vector<float>> evaluateInteger(
+            const T& featuremap, const std::vector<core::LineArray>& templates,
+            const std::vector<std::vector<core::Point2>>& translations)
+    {
+        return evaluate(featuremap, templates, translations);
+    }
+
+    /**
      * @brief Indicate whether batched evaluation is substantially cheaper than repeated small calls
      * @tparam T The specialized featuremap type
      * @param featuremap The given featuremap
@@ -76,6 +90,9 @@ namespace openfdcm::matching {
             minmaxTranslation(const core::LineArray& tmpl, core::Point2 const& align_vec) const = 0;
             [[nodiscard]] virtual std::vector<std::vector<float>> evaluate(const std::vector<core::LineArray>& templates,
                                                               const std::vector<std::vector<core::Point2>>& translations) const = 0;
+            [[nodiscard]] virtual std::vector<std::vector<float>> evaluateInteger(
+                    const std::vector<core::LineArray>& templates,
+                    const std::vector<std::vector<core::Point2>>& translations) const = 0;
             [[nodiscard]] virtual bool prefersBatchedEvaluation() const noexcept = 0;
         };
 
@@ -102,6 +119,13 @@ namespace openfdcm::matching {
             [[nodiscard]] std::vector<std::vector<float>> evaluate(const std::vector<core::LineArray>& templates,
                                                       const std::vector<std::vector<core::Point2>>& translations) const final {
                 return openfdcm::matching::evaluate(object, templates, translations);
+            }
+
+            [[nodiscard]] std::vector<std::vector<float>> evaluateInteger(
+                    const std::vector<core::LineArray>& templates,
+                    const std::vector<std::vector<core::Point2>>& translations) const final
+            {
+                return openfdcm::matching::evaluateInteger(object, templates, translations);
             }
 
             [[nodiscard]] bool prefersBatchedEvaluation() const noexcept final
@@ -139,6 +163,13 @@ namespace openfdcm::matching {
         [[nodiscard]] auto evaluate(const std::vector<core::LineArray>& templates,
                                     const std::vector<std::vector<core::Point2>>& translations) const {
             return pimpl->evaluate(templates, translations);
+        }
+
+        [[nodiscard]] auto evaluateInteger(
+                const std::vector<core::LineArray>& templates,
+                const std::vector<std::vector<core::Point2>>& translations) const
+        {
+            return pimpl->evaluateInteger(templates, translations);
         }
 
         /// True when one batched evaluate() call is much cheaper than many small
@@ -185,6 +216,20 @@ namespace openfdcm::matching {
     inline std::vector<std::vector<float>> evaluate(const FeatureMap& featuremap, const std::vector<core::LineArray>& templates,
                                        const std::vector<std::vector<core::Point2>>& translations) {
         return featuremap.evaluate(templates, translations);
+    }
+
+    /**
+     * @brief Evaluate a template with the original integer-pixel DT3 sampling
+     * @param featuremap The given featuremap
+     * @param templates The given templates
+     * @param translations The translations for which to evaluate each template
+     * @return The score of the evaluation
+     */
+    inline std::vector<std::vector<float>> evaluateInteger(
+            const FeatureMap& featuremap, const std::vector<core::LineArray>& templates,
+            const std::vector<std::vector<core::Point2>>& translations)
+    {
+        return featuremap.evaluateInteger(templates, translations);
     }
 
     /**

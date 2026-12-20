@@ -84,8 +84,8 @@ TEST_CASE("Dt3Gpu resident evaluation matches CPU scores")
             gpuMatchTemplate(),
             LineArray{{1, 2, 3}, {1, 2, 1}, {4, 5, 4}, {1, 1, 4}}};
     const std::vector<std::vector<Point2>> translations{
-            {{0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, -1}},
-            {{0, 0}, {1, 1}, {-1, -1}}};
+            {{0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, -1}, {0.25f, 0.5f}, {-0.5f, 0.25f}},
+            {{0, 0}, {1, 1}, {-1, -1}, {0.5f, -0.25f}}};
 
     const auto expected = evaluate(cpu, templates, translations);
     const auto actual = evaluate(gpu, templates, translations);
@@ -97,6 +97,13 @@ TEST_CASE("Dt3Gpu resident evaluation matches CPU scores")
             requireScoreClose(expected[templateIndex][candidate], actual[templateIndex][candidate]);
     }
 
+    const auto integerExpected = evaluateInteger(cpu, templates, translations);
+    const auto integerActual = evaluateInteger(gpu, templates, translations);
+    for (std::size_t templateIndex = 0; templateIndex < integerExpected.size(); ++templateIndex)
+        for (std::size_t candidate = 0; candidate < integerExpected[templateIndex].size(); ++candidate)
+            requireScoreClose(
+                    integerExpected[templateIndex][candidate], integerActual[templateIndex][candidate]);
+
     // Copies through FeatureMap share the device map and use the same evaluator.
     const FeatureMap erased = gpu;
     const auto erasedScores = evaluate(erased, templates, translations);
@@ -104,6 +111,11 @@ TEST_CASE("Dt3Gpu resident evaluation matches CPU scores")
     for (std::size_t templateIndex = 0; templateIndex < actual.size(); ++templateIndex)
         for (std::size_t candidate = 0; candidate < actual[templateIndex].size(); ++candidate)
             REQUIRE(erasedScores[templateIndex][candidate] == actual[templateIndex][candidate]);
+
+    const auto erasedIntegerScores = evaluateInteger(erased, templates, translations);
+    for (std::size_t templateIndex = 0; templateIndex < integerActual.size(); ++templateIndex)
+        for (std::size_t candidate = 0; candidate < integerActual[templateIndex].size(); ++candidate)
+            REQUIRE(erasedIntegerScores[templateIndex][candidate] == integerActual[templateIndex][candidate]);
 }
 
 TEST_CASE("Dt3Gpu resident DefaultMatch matches CPU results")

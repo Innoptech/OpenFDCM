@@ -61,6 +61,11 @@ namespace openfdcm::matching
 
         explicit Dt3Gpu(std::shared_ptr<const Impl> impl) noexcept : impl_{std::move(impl)} {}
 
+        [[nodiscard]] std::vector<std::vector<float>> evaluateImpl(
+                const std::vector<core::LineArray>& templates,
+                const std::vector<std::vector<core::Point2>>& translations,
+                bool bilinear) const;
+
         friend Dt3Gpu buildGpuFeaturemapResident(
                 const core::LineArray& scene,
                 const Dt3CpuParameters& params,
@@ -81,11 +86,17 @@ namespace openfdcm::matching
          * @brief Evaluate template candidates directly on the device map.
          *
          * Only template lines, translations, and scores are transferred. The
-         * feature map itself is never downloaded by this operation. Scores can
-         * differ from the CPU by floating-point rounding because the GPU sums
-         * line contributions serially while Eigen may vectorize the CPU sum.
+         * feature map itself is never downloaded by this operation. Endpoints
+         * are sampled bilinearly; evaluateInteger() retains the discrete path.
+         * Scores can differ from the CPU by floating-point rounding because the
+         * GPU sums line contributions serially while Eigen may vectorize the CPU sum.
          */
         [[nodiscard]] std::vector<std::vector<float>> evaluate(
+                const std::vector<core::LineArray>& templates,
+                const std::vector<std::vector<core::Point2>>& translations) const;
+
+        /** Evaluate with the original integer-pixel endpoint sampling. */
+        [[nodiscard]] std::vector<std::vector<float>> evaluateInteger(
                 const std::vector<core::LineArray>& templates,
                 const std::vector<std::vector<core::Point2>>& translations) const;
 
@@ -117,6 +128,11 @@ namespace openfdcm::matching
 
     template<>
     std::vector<std::vector<float>> evaluate<Dt3Gpu>(
+            const Dt3Gpu& featuremap, const std::vector<core::LineArray>& templates,
+            const std::vector<std::vector<core::Point2>>& translations);
+
+    template<>
+    std::vector<std::vector<float>> evaluateInteger<Dt3Gpu>(
             const Dt3Gpu& featuremap, const std::vector<core::LineArray>& templates,
             const std::vector<std::vector<core::Point2>>& translations);
 

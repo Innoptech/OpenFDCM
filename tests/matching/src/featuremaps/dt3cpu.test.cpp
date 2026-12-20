@@ -23,6 +23,7 @@ SOFTWARE.
 */
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
 #include "openfdcm/matching/featuremaps/dt3cpu.h"
 #include "test-utils/utils.h"
 
@@ -370,5 +371,28 @@ TEST_CASE("Dt3Cpu")
                                 expectedIt->second.size() * sizeof(float)) == 0);
         }
     }
+}
+
+TEST_CASE("Dt3Cpu bilinear evaluation retains the integer reference")
+{
+    RawImage<float> image{3, 3};
+    image << 0.f, 8.f, 0.f,
+             0.f, 0.f, 0.f,
+             0.f, 0.f, 0.f;
+    Dt3CpuMap<float> map;
+    map.emplace(0.f, std::move(image));
+    const Dt3Cpu featuremap{std::move(map), Point2{0.f, 0.f}, Size{3, 3}};
+    const LineArray horizontalLine{{0.f}, {0.f}, {1.f}, {0.f}};
+    const std::vector<std::vector<Point2>> translations{
+            {{0.f, 0.f}, {0.25f, 0.5f}, {1.f, 0.f}}};
+
+    const auto integerScores = evaluateInteger(featuremap, {horizontalLine}, translations);
+    const auto bilinearScores = evaluate(featuremap, {horizontalLine}, translations);
+    REQUIRE(integerScores.at(0).at(0) == Catch::Approx(8.f));
+    REQUIRE(integerScores.at(0).at(1) == Catch::Approx(8.f));
+    REQUIRE(integerScores.at(0).at(2) == Catch::Approx(8.f));
+    REQUIRE(bilinearScores.at(0).at(0) == Catch::Approx(8.f));
+    REQUIRE(bilinearScores.at(0).at(1) == Catch::Approx(2.f));
+    REQUIRE(bilinearScores.at(0).at(2) == Catch::Approx(8.f));
 }
 

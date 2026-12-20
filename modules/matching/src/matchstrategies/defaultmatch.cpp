@@ -27,6 +27,7 @@ SOFTWARE.
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 
 using namespace openfdcm::core;
@@ -49,6 +50,11 @@ namespace openfdcm::matching
         constexpr std::size_t provisionalShortlistSize = 16;
         constexpr std::size_t consensusFinalistCount = 4;
         constexpr std::size_t maximumHypothesesPerTemplate = 4;
+        // Coarse hypothesis generation stays on the integer evaluator. Only the
+        // best returned poses receive this bounded, five-scale local refinement.
+        constexpr std::size_t refinedMatchCount = 4;
+        constexpr int refinementLevelCount = 5;
+        constexpr float initialTranslationStep = 0.5f;
         // A line supports a pose when its endpoint DT3 residuals differ by less
         // than this value. Two template lines must support the same pose.
         constexpr float consensusLineScoreThreshold = 20.f;
@@ -276,6 +282,145 @@ namespace openfdcm::matching
                         static_cast<int>(templateIndex), candidate.score, candidate.transform);
             }
         }
+
+        [[nodiscard]] bool isInsideFeatureMap(
+                const FeatureMap& featuremap, const LineArray& tmpl)
+        {
+            const auto [minimum, maximum] = minmaxTranslation(featuremap, tmpl, Point2{1.f, 0.f});
+            return std::isfinite(minimum) && std::isfinite(maximum);
+        }
+
+        void scoreAndSelectPoses(
+                const FeatureMap& featuremap,
+                const std::vector<LineArray>& templates,
+                std::vector<Match>& matches,
+                detail::PoseRefinementWorkspace& workspace)
+        {
+            workspace.candidateTemplates.clear();
+            workspace.candidateTranslations.clear();
+            workspace.candidateTemplates.reserve(matches.size());
+            workspace.candidateTranslations.reserve(matches.size());
+            for (const Match& match : matches)
+            {
+                workspace.candidateTemplates.push_back(transform(templates[match.tmplIdx], match.transform));
+                workspace.candidateTranslations.push_back({Point2{0.f, 0.f}});
+            }
+
+            const auto scores = evaluate(
+                    featuremap, workspace.candidateTemplates, workspace.candidateTranslations);
+            for (std::size_t index = 0; index < matches.size(); ++index)
+                matches[index].score = scores[index][0];
+
+            workspace.selectedIndices.resize(matches.size());
+            std::iota(workspace.selectedIndices.begin(), workspace.selectedIndices.end(), 0);
+            std::stable_sort(
+                    workspace.selectedIndices.begin(), workspace.selectedIndices.end(),
+                    [&](const std::size_t lhs, const std::size_t rhs) {
+                        return matches[lhs].score < matches[rhs].score;
+                    });
+            workspace.selectedIndices.resize(std::min(refinedMatchCount, matches.size()));
+
+            workspace.currentTemplates.clear();
+            workspace.currentTransforms.clear();
+            workspace.currentScores.clear();
+            for (const std::size_t index : workspace.selectedIndices)
+            {
+                workspace.currentTemplates.push_back(workspace.candidateTemplates[index]);
+                workspace.currentTransforms.push_back(matches[index].transform);
+                workspace.currentScores.push_back(matches[index].score);
+            }
+        }
+
+        void generateRefinementNeighbors(
+                const FeatureMap& featuremap,
+                const float translationStep,
+                detail::PoseRefinementWorkspace& workspace)
+        {
+            workspace.candidateTemplates.clear();
+            workspace.candidateTranslations.clear();
+            workspace.candidateTransforms.clear();
+            workspace.candidateOwners.clear();
+            for (std::size_t owner = 0; owner < workspace.currentTemplates.size(); ++owner)
+            {
+                for (int y = -1; y <= 1; ++y)
+                    for (int x = -1; x <= 1; ++x)
+                    {
+                        const Point2 translation{x * translationStep, y * translationStep};
+                        LineArray candidate = translate(workspace.currentTemplates[owner], translation);
+                        if (!isInsideFeatureMap(featuremap, candidate))
+                            continue;
+
+                        workspace.candidateTemplates.push_back(std::move(candidate));
+                        workspace.candidateTranslations.push_back({Point2{0.f, 0.f}});
+                        workspace.candidateTransforms.push_back(
+                                combine(translation, workspace.currentTransforms[owner]));
+                        workspace.candidateOwners.push_back(owner);
+                    }
+            }
+        }
+
+        void acceptImprovingNeighbors(
+                const std::vector<std::vector<float>>& scores,
+                detail::PoseRefinementWorkspace& workspace)
+        {
+            std::array<float, refinedMatchCount> bestScores;
+            std::array<std::size_t, refinedMatchCount> bestCandidates;
+            bestCandidates.fill(std::numeric_limits<std::size_t>::max());
+            for (std::size_t owner = 0; owner < workspace.currentScores.size(); ++owner)
+                bestScores[owner] = workspace.currentScores[owner];
+
+            for (std::size_t candidate = 0; candidate < workspace.candidateTemplates.size(); ++candidate)
+            {
+                const std::size_t owner = workspace.candidateOwners[candidate];
+                const float score = scores[candidate][0];
+                if (score < bestScores[owner])
+                {
+                    bestScores[owner] = score;
+                    bestCandidates[owner] = candidate;
+                }
+            }
+
+            for (std::size_t owner = 0; owner < workspace.currentTemplates.size(); ++owner)
+            {
+                const std::size_t best = bestCandidates[owner];
+                if (best == std::numeric_limits<std::size_t>::max())
+                    continue;
+                workspace.currentTemplates[owner] = workspace.candidateTemplates[best];
+                workspace.currentTransforms[owner] = workspace.candidateTransforms[best];
+                workspace.currentScores[owner] = bestScores[owner];
+            }
+        }
+    }
+
+    namespace detail
+    {
+        void refineMatchPoses(
+                const FeatureMap& featuremap,
+                const std::vector<LineArray>& templates,
+                std::vector<Match>& matches,
+                PoseRefinementWorkspace& workspace)
+        {
+            if (matches.empty())
+                return;
+
+            scoreAndSelectPoses(featuremap, templates, matches, workspace);
+            float translationStep = initialTranslationStep;
+            for (int level = 0; level < refinementLevelCount; ++level)
+            {
+                generateRefinementNeighbors(featuremap, translationStep, workspace);
+                const auto scores = evaluate(
+                        featuremap, workspace.candidateTemplates, workspace.candidateTranslations);
+                acceptImprovingNeighbors(scores, workspace);
+                translationStep /= 2.f;
+            }
+
+            for (std::size_t owner = 0; owner < workspace.selectedIndices.size(); ++owner)
+            {
+                Match& match = matches[workspace.selectedIndices[owner]];
+                match.transform = workspace.currentTransforms[owner];
+                match.score = workspace.currentScores[owner];
+            }
+        }
     }
 
     template<>
@@ -294,7 +439,7 @@ namespace openfdcm::matching
         if (workspace.provisional.empty())
             return {};
 
-        const auto initialScores = evaluate(
+        const auto initialScores = evaluateInteger(
                 featuremap, workspace.alignedTemplates, workspace.zeroTranslations);
         shortlistProvisionalHypotheses(initialScores, templates, workspace);
 
@@ -303,7 +448,7 @@ namespace openfdcm::matching
 
         buildFinalists(optimized, templates, workspace);
         buildConsensusLines(workspace);
-        const auto lineScores = evaluate(
+        const auto lineScores = evaluateInteger(
                 featuremap, workspace.consensusLines, workspace.consensusTranslations);
 
         std::vector<Match> matches;
@@ -311,6 +456,7 @@ namespace openfdcm::matching
         for (std::size_t templateIndex = 0; templateIndex < templates.size(); ++templateIndex)
             appendConsensusMatches(templateIndex, lineScores, templates, workspace, matches);
 
+        detail::refineMatchPoses(featuremap, templates, matches, workspace.refinement);
         return matches;
     }
 }

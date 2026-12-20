@@ -351,6 +351,64 @@ namespace openfdcm::matching::detail
             }
             scores[candidateIndex] = score;
         }
+
+        __device__ float sampleBilinear(
+                const float* feature,
+                const int width,
+                const int height,
+                const float x,
+                const float y)
+        {
+            const int x0 = __float2int_rd(x);
+            const int y0 = __float2int_rd(y);
+            const float xWeight = __fsub_rn(x, static_cast<float>(x0));
+            const float yWeight = __fsub_rn(y, static_cast<float>(y0));
+            if (xWeight == 0.f && yWeight == 0.f)
+                return feature[static_cast<std::size_t>(x0) * height + y0];
+
+            const int x1 = min(x0 + 1, width - 1);
+            const int y1 = min(y0 + 1, height - 1);
+            const float top = __fadd_rn(
+                    __fmul_rn(__fsub_rn(1.f, xWeight), feature[static_cast<std::size_t>(x0) * height + y0]),
+                    __fmul_rn(xWeight, feature[static_cast<std::size_t>(x1) * height + y0]));
+            const float bottom = __fadd_rn(
+                    __fmul_rn(__fsub_rn(1.f, xWeight), feature[static_cast<std::size_t>(x0) * height + y1]),
+                    __fmul_rn(xWeight, feature[static_cast<std::size_t>(x1) * height + y1]));
+            return __fadd_rn(
+                    __fmul_rn(__fsub_rn(1.f, yWeight), top),
+                    __fmul_rn(yWeight, bottom));
+        }
+
+        __global__ void evaluateBilinearKernel(
+                const float* featuremap,
+                std::size_t imageSize,
+                int width,
+                int height,
+                const GpuEvaluationLine* lines,
+                const GpuEvaluationCandidate* candidates,
+                std::size_t candidateCount,
+                float* scores)
+        {
+            const std::size_t candidateIndex = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (candidateIndex >= candidateCount)
+                return;
+
+            const GpuEvaluationCandidate candidate = candidates[candidateIndex];
+            float score = 0.f;
+            for (int i = 0; i < candidate.lineCount; ++i)
+            {
+                const GpuEvaluationLine line = lines[candidate.firstLine + i];
+                const float x1 = __fadd_rn(line.x1, candidate.translationX);
+                const float y1 = __fadd_rn(line.y1, candidate.translationY);
+                const float x2 = __fadd_rn(line.x2, candidate.translationX);
+                const float y2 = __fadd_rn(line.y2, candidate.translationY);
+                const float* feature = featuremap + static_cast<std::size_t>(line.orientation) * imageSize;
+                const float lookup1 = sampleBilinear(feature, width, height, x1, y1);
+                const float lookup2 = sampleBilinear(feature, width, height, x2, y2);
+                score = __fadd_rn(score, fabsf(__fsub_rn(lookup1, lookup2)));
+            }
+            scores[candidateIndex] = score;
+        }
     }
 
     void gpuDistanceTransform(
@@ -441,5 +499,23 @@ namespace openfdcm::matching::detail
                 featuremap, imageSize, height, lines, candidates, candidateCount, scores);
         checkCuda(cudaGetLastError(), "evaluation kernel launch");
         checkCuda(cudaStreamSynchronize(nullptr), "evaluation synchronization");
+    }
+
+    void gpuEvaluateBilinear(
+            const float* featuremap,
+            std::size_t imageSize,
+            int width,
+            int height,
+            const GpuEvaluationLine* lines,
+            const GpuEvaluationCandidate* candidates,
+            std::size_t candidateCount,
+            float* scores)
+    {
+        if (candidateCount == 0)
+            return;
+        evaluateBilinearKernel<<<gridSize(candidateCount), blockSize>>>(
+                featuremap, imageSize, width, height, lines, candidates, candidateCount, scores);
+        checkCuda(cudaGetLastError(), "bilinear evaluation kernel launch");
+        checkCuda(cudaStreamSynchronize(nullptr), "bilinear evaluation synchronization");
     }
 }

@@ -140,9 +140,10 @@ namespace openfdcm::matching
         return impl_ ? impl_->valueCount * sizeof(float) : 0;
     }
 
-    std::vector<std::vector<float>> Dt3Gpu::evaluate(
+    std::vector<std::vector<float>> Dt3Gpu::evaluateImpl(
             const std::vector<core::LineArray>& templates,
-            const std::vector<std::vector<core::Point2>>& translations) const
+            const std::vector<std::vector<core::Point2>>& translations,
+            const bool bilinear) const
     {
         std::vector<std::vector<float>> scores(templates.size());
         std::size_t candidateCount = 0;
@@ -207,9 +208,19 @@ namespace openfdcm::matching
                           candidates.size() * sizeof(detail::GpuEvaluationCandidate), cudaMemcpyHostToDevice),
                   "evaluation candidate upload");
 
-        detail::gpuEvaluate(
-                impl_->data->get(), impl_->imageSize, static_cast<int>(impl_->featureSize.y()),
-                deviceLines.get(), deviceCandidates.get(), candidates.size(), deviceScores.get());
+        if (bilinear)
+        {
+            detail::gpuEvaluateBilinear(
+                    impl_->data->get(), impl_->imageSize,
+                    static_cast<int>(impl_->featureSize.x()), static_cast<int>(impl_->featureSize.y()),
+                    deviceLines.get(), deviceCandidates.get(), candidates.size(), deviceScores.get());
+        }
+        else
+        {
+            detail::gpuEvaluate(
+                    impl_->data->get(), impl_->imageSize, static_cast<int>(impl_->featureSize.y()),
+                    deviceLines.get(), deviceCandidates.get(), candidates.size(), deviceScores.get());
+        }
 
         std::vector<float> flatScores(candidates.size());
         checkCuda(cudaMemcpy(
@@ -222,6 +233,20 @@ namespace openfdcm::matching
             for (float& score : templateScores)
                 score = flatScores[scoreIndex++];
         return scores;
+    }
+
+    std::vector<std::vector<float>> Dt3Gpu::evaluate(
+            const std::vector<core::LineArray>& templates,
+            const std::vector<std::vector<core::Point2>>& translations) const
+    {
+        return evaluateImpl(templates, translations, true);
+    }
+
+    std::vector<std::vector<float>> Dt3Gpu::evaluateInteger(
+            const std::vector<core::LineArray>& templates,
+            const std::vector<std::vector<core::Point2>>& translations) const
+    {
+        return evaluateImpl(templates, translations, false);
     }
 
     Dt3Cpu Dt3Gpu::download(const std::shared_ptr<BS::thread_pool>& pool_ptr) const
@@ -484,5 +509,13 @@ namespace openfdcm::matching
             const std::vector<std::vector<core::Point2>>& translations)
     {
         return featuremap.evaluate(templates, translations);
+    }
+
+    template<>
+    std::vector<std::vector<float>> evaluateInteger<Dt3Gpu>(
+            const Dt3Gpu& featuremap, const std::vector<core::LineArray>& templates,
+            const std::vector<std::vector<core::Point2>>& translations)
+    {
+        return featuremap.evaluateInteger(templates, translations);
     }
 }
