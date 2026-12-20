@@ -60,7 +60,7 @@ endif()
 option(OPENFDCM_BUILD_PYTHON "Enable the compilation of the python bindings." OFF)
 option(OPENFDCM_BUILD_TESTS "Enable the compilation of the test files." OFF)
 option(OPENFDCM_BUILD_DOCS "Enable the build of the documentation and website." OFF)
-option(OPENFDCM_BUILD_CUDA "Enable the CUDA DT3 feature map implementation." OFF)
+option(OPENFDCM_BUILD_CUDA "Enable the CUDA feature map implementations." OFF)
 
 if(OPENFDCM_BUILD_CUDA)
     if(NOT DEFINED CMAKE_CUDA_COMPILER AND EXISTS "/usr/local/cuda/bin/nvcc")

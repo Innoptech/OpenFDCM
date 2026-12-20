@@ -9,8 +9,10 @@
 
 // featuremaps
 #include "openfdcm/matching/featuremaps/dt3cpu.h"
+#include "openfdcm/matching/featuremaps/edgemaskcpu.h"
 #ifdef OPENFDCM_HAS_CUDA
 #include "openfdcm/matching/featuremaps/dt3gpu.h"
+#include "openfdcm/matching/featuremaps/edgemaskgpu.h"
 #endif
 
 // matchstrategies
