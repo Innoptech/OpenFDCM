@@ -342,6 +342,12 @@ namespace openfdcm::matching::detail
                 const int y1 = __float2int_rz(__fadd_rn(line.y1, candidate.translationY));
                 const int x2 = __float2int_rz(__fadd_rn(line.x2, candidate.translationX));
                 const int y2 = __float2int_rz(__fadd_rn(line.y2, candidate.translationY));
+                // The integer kernel only receives the (square) image height.
+                if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0
+                    || x1 >= height || y1 >= height || x2 >= height || y2 >= height) {
+                    scores[candidateIndex] = FLT_MAX;
+                    return;
+                }
                 const std::size_t orientationOffset = static_cast<std::size_t>(line.orientation) * imageSize;
                 const float lookup1 = featuremap[orientationOffset +
                         static_cast<std::size_t>(x1) * height + y1];
@@ -402,6 +408,12 @@ namespace openfdcm::matching::detail
                 const float y1 = __fadd_rn(line.y1, candidate.translationY);
                 const float x2 = __fadd_rn(line.x2, candidate.translationX);
                 const float y2 = __fadd_rn(line.y2, candidate.translationY);
+                if (x1 < 0.f || y1 < 0.f || x2 < 0.f || y2 < 0.f
+                    || x1 >= static_cast<float>(width) || y1 >= static_cast<float>(height)
+                    || x2 >= static_cast<float>(width) || y2 >= static_cast<float>(height)) {
+                    scores[candidateIndex] = FLT_MAX;
+                    return;
+                }
                 const float* feature = featuremap + static_cast<std::size_t>(line.orientation) * imageSize;
                 const float lookup1 = sampleBilinear(feature, width, height, x1, y1);
                 const float lookup2 = sampleBilinear(feature, width, height, x2, y2);

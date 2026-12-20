@@ -171,6 +171,18 @@ namespace openfdcm::matching
             return (1.f - yWeight) * top + yWeight * bottom;
         }
 
+        /// True when both endpoints of a line can be sampled inside the feature image.
+        /// Candidates outside the map are rejected instead of reading out of bounds:
+        /// the refinement rescores every match, including ones the search placed
+        /// partly outside the feature image.
+        [[nodiscard]] bool insideFeatureImage(
+                const core::RawImage<float>& feature, const core::Point2& point) noexcept
+        {
+            return point.x() >= 0.f && point.y() >= 0.f
+                && point.x() < static_cast<float>(feature.cols())
+                && point.y() < static_cast<float>(feature.rows());
+        }
+
         template<bool Bilinear>
         [[nodiscard]] float sampleFeature(
                 const core::RawImage<float>& feature, const core::Point2& point) noexcept
@@ -207,15 +219,23 @@ namespace openfdcm::matching
                     const core::LineArray& translatedTmpl = core::translate(
                             tmpl, featuremap.getSceneTranslation() + translation);
                     Eigen::VectorXf score_per_line(translatedTmpl.cols());
+                    bool candidateInside{true};
                     for (long i = 0; i < translatedTmpl.cols(); ++i)
                     {
                         const core::Line& line = core::getLine(translatedTmpl, i);
                         const auto& feature = line_orientation_it[i]->second;
+                        if (!insideFeatureImage(feature, core::p1(line))
+                            || !insideFeatureImage(feature, core::p2(line))) {
+                            candidateInside = false;
+                            break;
+                        }
                         const float lookup_p1 = sampleFeature<Bilinear>(feature, core::p1(line));
                         const float lookup_p2 = sampleFeature<Bilinear>(feature, core::p2(line));
                         score_per_line(i) = std::abs(lookup_p1 - lookup_p2);
                     }
-                    scores[tmpl_idx].emplace_back(score_per_line.sum());
+                    scores[tmpl_idx].emplace_back(
+                            candidateInside ? score_per_line.sum()
+                                            : std::numeric_limits<float>::max());
                 }
             }
             return scores;
