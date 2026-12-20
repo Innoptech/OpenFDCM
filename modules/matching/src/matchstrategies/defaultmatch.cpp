@@ -23,11 +23,260 @@ SOFTWARE.
 */
 
 #include "openfdcm/matching/matchstrategies/defaultmatch.h"
+#include "openfdcm/core/drawing.h"
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
 
 using namespace openfdcm::core;
 
 namespace openfdcm::matching
 {
+    namespace detail
+    {
+        struct DefaultMatchAccess
+        {
+            [[nodiscard]] static ConsensusWorkspace& workspace(DefaultMatch const& matcher) noexcept
+            {
+                return matcher.workspace_;
+            }
+        };
+    }
+
+    namespace
+    {
+        constexpr std::size_t provisionalShortlistSize = 16;
+        constexpr std::size_t consensusFinalistCount = 4;
+        constexpr std::size_t maximumHypothesesPerTemplate = 4;
+        // A line supports a pose when its endpoint DT3 residuals differ by less
+        // than this value. Two template lines must support the same pose.
+        constexpr float consensusLineScoreThreshold = 20.f;
+        constexpr float maximumConsensusAngle = 7.5f * static_cast<float>(M_PI) / 180.f;
+
+        [[nodiscard]] float templateScale(LineArray const& tmpl) noexcept
+        {
+            const Eigen::Matrix<float, 2, -1> centers = getCenter(tmpl);
+            return centers.cols() > 0
+                    ? (centers.rowwise().maxCoeff() - centers.rowwise().minCoeff()).norm()
+                    : 0.f;
+        }
+
+        // Line pairs are only provisional seeds. A seed becomes a match only
+        // after optimization and independent support from multiple DT3 lines.
+        void generateProvisionalHypotheses(
+                SearchStrategy const& searcher,
+                FeatureMap const& featuremap,
+                std::vector<LineArray> const& templates,
+                LineArray const& scene,
+                detail::ConsensusWorkspace& workspace)
+        {
+            workspace.alignedTemplates.clear();
+            workspace.alignments.clear();
+            workspace.transforms.clear();
+            workspace.provisional.clear();
+            workspace.zeroTranslations.clear();
+            workspace.templateOffsets.clear();
+            workspace.templateOffsets.push_back(0);
+
+            for (std::size_t templateIndex = 0; templateIndex < templates.size(); ++templateIndex)
+            {
+                const auto& tmpl = templates[templateIndex];
+                workspace.seedCombinations = establishSearchStrategy(searcher, tmpl, scene);
+                std::size_t seedIndex = 0;
+                for (SearchCombination const& combination : workspace.seedCombinations)
+                {
+                    const Line templateLine = getLine(
+                            tmpl, static_cast<long>(combination.getTmplLineIdx()));
+                    const Line sceneLine = getLine(
+                            scene, static_cast<long>(combination.getSceneLineIdx()));
+                    if (getLength(templateLine)(0) == 0.f || getLength(sceneLine)(0) == 0.f)
+                        continue;
+
+                    for (Mat23 const& transform : align(templateLine, sceneLine))
+                    {
+                        const Point2 alignment = normalize(sceneLine);
+                        const LineArray alignedTemplate = core::transform(tmpl, transform);
+                        const auto [minimumTranslation, maximumTranslation] = minmaxTranslation(
+                                featuremap, alignedTemplate, rasterizeVector(alignment));
+                        if (!std::isfinite(minimumTranslation) || !std::isfinite(maximumTranslation))
+                            continue;
+
+                        workspace.transforms.push_back(transform);
+                        workspace.alignedTemplates.push_back(alignedTemplate);
+                        workspace.alignments.push_back(alignment);
+                        workspace.zeroTranslations.push_back({Point2{0.f, 0.f}});
+                        workspace.provisional.push_back({seedIndex++});
+                    }
+                }
+                workspace.templateOffsets.push_back(workspace.provisional.size());
+            }
+        }
+
+        void shortlistProvisionalHypotheses(
+                std::vector<std::vector<float>> const& initialScores,
+                std::vector<LineArray> const& templates,
+                detail::ConsensusWorkspace& workspace)
+        {
+            workspace.selectedIndices.clear();
+            workspace.selectedTemplates.clear();
+            workspace.selectedAlignments.clear();
+            workspace.selectedOffsets.clear();
+            workspace.selectedOffsets.push_back(0);
+
+            for (std::size_t templateIndex = 0; templateIndex < templates.size(); ++templateIndex)
+            {
+                const std::size_t begin = workspace.templateOffsets[templateIndex];
+                const std::size_t end = workspace.templateOffsets[templateIndex + 1];
+                workspace.rankedIndices.resize(end - begin);
+                std::iota(workspace.rankedIndices.begin(), workspace.rankedIndices.end(), begin);
+                std::stable_sort(
+                        workspace.rankedIndices.begin(), workspace.rankedIndices.end(),
+                        [&](std::size_t lhs, std::size_t rhs) {
+                            const float leftScore = initialScores[lhs][0];
+                            const float rightScore = initialScores[rhs][0];
+                            if (leftScore != rightScore)
+                                return leftScore < rightScore;
+                            return workspace.provisional[lhs].seedIndex <
+                                   workspace.provisional[rhs].seedIndex;
+                        });
+
+                const std::size_t count = std::min(
+                        provisionalShortlistSize, workspace.rankedIndices.size());
+                for (std::size_t rank = 0; rank < count; ++rank)
+                {
+                    const std::size_t index = workspace.rankedIndices[rank];
+                    workspace.selectedIndices.push_back(index);
+                    workspace.selectedTemplates.push_back(workspace.alignedTemplates[index]);
+                    workspace.selectedAlignments.push_back(workspace.alignments[index]);
+                }
+                workspace.selectedOffsets.push_back(workspace.selectedIndices.size());
+            }
+        }
+
+        [[nodiscard]] bool similarPose(
+                Mat23 const& lhs,
+                Mat23 const& rhs,
+                float translationTolerance) noexcept
+        {
+            const float lhsAngle = std::atan2(lhs(1, 0), lhs(0, 0));
+            const float rhsAngle = std::atan2(rhs(1, 0), rhs(0, 0));
+            const float angleDifference = std::abs(constrainAngle(lhsAngle - rhsAngle));
+            const Point2 translationDifference =
+                    lhs.block<2, 1>(0, 2) - rhs.block<2, 1>(0, 2);
+            return angleDifference <= maximumConsensusAngle &&
+                   translationDifference.norm() <= translationTolerance;
+        }
+
+        void buildFinalists(
+                std::vector<std::optional<OptimalTranslation>> const& optimized,
+                std::vector<LineArray> const& templates,
+                detail::ConsensusWorkspace& workspace)
+        {
+            workspace.finalists.clear();
+            workspace.finalistOffsets.clear();
+            workspace.finalistOffsets.push_back(0);
+            for (std::size_t templateIndex = 0; templateIndex < templates.size(); ++templateIndex)
+            {
+                workspace.candidates.clear();
+                const std::size_t begin = workspace.selectedOffsets[templateIndex];
+                const std::size_t end = workspace.selectedOffsets[templateIndex + 1];
+                for (std::size_t selected = begin; selected < end; ++selected)
+                {
+                    if (!optimized[selected])
+                        continue;
+
+                    const std::size_t index = workspace.selectedIndices[selected];
+                    workspace.candidates.push_back({
+                            combine(optimized[selected]->translation, workspace.transforms[index]),
+                            optimized[selected]->translation,
+                            index,
+                            workspace.provisional[index].seedIndex,
+                            optimized[selected]->score});
+                }
+
+                std::stable_sort(
+                        workspace.candidates.begin(), workspace.candidates.end(),
+                        [](detail::ConsensusCandidate const& lhs,
+                           detail::ConsensusCandidate const& rhs) {
+                            if (lhs.score != rhs.score)
+                                return lhs.score < rhs.score;
+                            return lhs.seedIndex < rhs.seedIndex;
+                        });
+                const std::size_t count = std::min(consensusFinalistCount, workspace.candidates.size());
+                workspace.finalists.insert(
+                        workspace.finalists.end(), workspace.candidates.begin(),
+                        workspace.candidates.begin() + count);
+                workspace.finalistOffsets.push_back(workspace.finalists.size());
+            }
+        }
+
+        // Evaluate each finalist's lines independently at its optimized pose.
+        // This measures consensus without assuming that segment midpoints agree.
+        void buildConsensusLines(detail::ConsensusWorkspace& workspace)
+        {
+            workspace.consensusLines.clear();
+            workspace.consensusTranslations.clear();
+            workspace.consensusLineOffsets.clear();
+            workspace.consensusLineOffsets.push_back(0);
+            for (const auto& finalist : workspace.finalists)
+            {
+                const LineArray finalTemplate = translate(
+                        workspace.alignedTemplates[finalist.provisionalIndex],
+                        finalist.optimizationTranslation);
+                for (long lineIndex = 0; lineIndex < finalTemplate.cols(); ++lineIndex)
+                {
+                    workspace.consensusLines.push_back(LineArray{getLine(finalTemplate, lineIndex)});
+                    workspace.consensusTranslations.push_back({Point2{0.f, 0.f}});
+                }
+                workspace.consensusLineOffsets.push_back(workspace.consensusLines.size());
+            }
+        }
+
+        void appendConsensusMatches(
+                std::size_t templateIndex,
+                std::vector<std::vector<float>> const& lineScores,
+                std::vector<LineArray> const& templates,
+                detail::ConsensusWorkspace& workspace,
+                std::vector<Match>& matches)
+        {
+            workspace.distinctCandidates.clear();
+            const float translationTolerance = std::max(
+                    3.f, 0.05f * templateScale(templates[templateIndex]));
+            const std::size_t begin = workspace.finalistOffsets[templateIndex];
+            const std::size_t end = workspace.finalistOffsets[templateIndex + 1];
+            for (std::size_t finalistIndex = begin; finalistIndex < end; ++finalistIndex)
+            {
+                const std::size_t lineBegin = workspace.consensusLineOffsets[finalistIndex];
+                const std::size_t lineEnd = workspace.consensusLineOffsets[finalistIndex + 1];
+                const std::size_t support = static_cast<std::size_t>(std::count_if(
+                        lineScores.begin() + lineBegin, lineScores.begin() + lineEnd,
+                        [](std::vector<float> const& score) {
+                            return score[0] < consensusLineScoreThreshold;
+                        }));
+                if (support < 2)
+                    continue;
+
+                const auto& candidate = workspace.finalists[finalistIndex];
+                const bool duplicate = std::any_of(
+                        workspace.distinctCandidates.begin(), workspace.distinctCandidates.end(),
+                        [&](detail::ConsensusCandidate const& kept) {
+                            return similarPose(candidate.transform, kept.transform, translationTolerance);
+                        });
+                if (!duplicate)
+                    workspace.distinctCandidates.push_back(candidate);
+            }
+
+            const std::size_t count = std::min(
+                    maximumHypothesesPerTemplate, workspace.distinctCandidates.size());
+            for (std::size_t index = 0; index < count; ++index)
+            {
+                const auto& candidate = workspace.distinctCandidates[index];
+                matches.emplace_back(
+                        static_cast<int>(templateIndex), candidate.score, candidate.transform);
+            }
+        }
+    }
 
     template<>
     std::vector<Match> search(const DefaultMatch& matcher,
@@ -40,51 +289,28 @@ namespace openfdcm::matching
         if (templates.empty() or originalScene.cols() == 0 or featuremap.getFeatureSize() == core::Size{0,0})
             return {};
 
-        std::vector<Match> all_matches{};
+        auto& workspace = detail::DefaultMatchAccess::workspace(matcher);
+        generateProvisionalHypotheses(searcher, featuremap, templates, originalScene, workspace);
+        if (workspace.provisional.empty())
+            return {};
 
-        // Matching
-        std::vector<core::LineArray> aligned_templates{}; aligned_templates.reserve(templates.size()*2);
-        std::vector<int> template_indices{}; template_indices.reserve(aligned_templates.size());
-        std::vector<core::Point2> alignments{}; alignments.reserve(aligned_templates.size());
-        std::vector<Mat23> transforms{}; transforms.reserve(aligned_templates.size());
+        const auto initialScores = evaluate(
+                featuremap, workspace.alignedTemplates, workspace.zeroTranslations);
+        shortlistProvisionalHypotheses(initialScores, templates, workspace);
 
-        for (size_t tmpl_idx{0}; tmpl_idx<templates.size(); ++tmpl_idx)
-        {
-            auto const& tmpl = templates[tmpl_idx];
-            if (tmpl.size() == 0) continue;
-            for (SearchCombination const& combination : establishSearchStrategy(searcher, tmpl, originalScene))
-            {
-                const auto& scene_line = getLine(originalScene, combination.getSceneLineIdx());
-                const auto& tmpl_line = getLine(tmpl, combination.getTmplLineIdx());
-                const auto& align_vec = normalize(scene_line);
+        const auto optimized = optimize(
+                optimizer, workspace.selectedTemplates, workspace.selectedAlignments, featuremap);
 
-                auto const& [transf, transf_rev] = align(tmpl_line, scene_line);
-                transforms.emplace_back(transf);
-                transforms.emplace_back(transf_rev);
-                template_indices.emplace_back(tmpl_idx);
-                template_indices.emplace_back(tmpl_idx);
-                aligned_templates.emplace_back(transform(tmpl, transf));
-                aligned_templates.emplace_back(transform(tmpl, transf_rev));
-                alignments.emplace_back(align_vec);
-                alignments.emplace_back(align_vec);
-            }
-        }
+        buildFinalists(optimized, templates, workspace);
+        buildConsensusLines(workspace);
+        const auto lineScores = evaluate(
+                featuremap, workspace.consensusLines, workspace.consensusTranslations);
 
-        std::vector<std::optional<OptimalTranslation>> const& results = optimize(
-                optimizer, aligned_templates, alignments, featuremap);
+        std::vector<Match> matches;
+        matches.reserve(templates.size() * maximumHypothesesPerTemplate);
+        for (std::size_t templateIndex = 0; templateIndex < templates.size(); ++templateIndex)
+            appendConsensusMatches(templateIndex, lineScores, templates, workspace, matches);
 
-        for(size_t res_idx{0}; res_idx<aligned_templates.size(); ++res_idx)
-        {
-            auto const& res = results[res_idx];
-            if (res.has_value())
-            {
-
-                OptimalTranslation const& opt_transl = *res;
-                Mat23 combined = combine(opt_transl.translation, transforms.at(res_idx));
-                all_matches.emplace_back(template_indices[res_idx], opt_transl.score, combined);
-            }
-        }
-
-        return all_matches;
+        return matches;
     }
 }

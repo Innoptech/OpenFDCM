@@ -28,11 +28,62 @@ SOFTWARE.
 
 namespace openfdcm::matching
 {
+    namespace detail
+    {
+        struct ProvisionalHypothesis
+        {
+            std::size_t seedIndex;
+        };
+
+        struct ConsensusCandidate
+        {
+            core::Mat23 transform{};
+            core::Point2 optimizationTranslation{};
+            std::size_t provisionalIndex{};
+            std::size_t seedIndex{};
+            float score{};
+        };
+
+        /// Reusable host storage owned by a match strategy. Copying the strategy
+        /// copies this storage, preserving value semantics and thread independence.
+        struct ConsensusWorkspace
+        {
+            std::vector<SearchCombination> seedCombinations;
+            std::vector<core::LineArray> alignedTemplates;
+            std::vector<core::Point2> alignments;
+            std::vector<core::Mat23> transforms;
+            std::vector<ProvisionalHypothesis> provisional;
+            std::vector<std::vector<core::Point2>> zeroTranslations;
+            std::vector<std::size_t> templateOffsets;
+            std::vector<std::size_t> rankedIndices;
+            std::vector<std::size_t> selectedIndices;
+            std::vector<std::size_t> selectedOffsets;
+            std::vector<core::LineArray> selectedTemplates;
+            std::vector<core::Point2> selectedAlignments;
+            std::vector<ConsensusCandidate> candidates;
+            std::vector<ConsensusCandidate> finalists;
+            std::vector<std::size_t> finalistOffsets;
+            std::vector<core::LineArray> consensusLines;
+            std::vector<std::vector<core::Point2>> consensusTranslations;
+            std::vector<std::size_t> consensusLineOffsets;
+            std::vector<ConsensusCandidate> distinctCandidates;
+        };
+
+        struct DefaultMatchAccess;
+    }
+
+    /// DT3-guided consensus matching. Provisional line-pair seeds are shortlisted
+    /// by their batched score, optimized, and returned only when at least two
+    /// template lines support the same optimized pose.
     class DefaultMatch : public MatchStrategyInstance
     {
     public:
         DefaultMatch() = default;
+
     private:
+        mutable detail::ConsensusWorkspace workspace_{};
+
+        friend struct detail::DefaultMatchAccess;
     };
 
 

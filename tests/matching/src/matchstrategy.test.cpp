@@ -23,6 +23,7 @@ SOFTWARE.
  */
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
 #include "test-utils/utils.h"
 #include "openfdcm/matching/matchstrategies/defaultmatch.h"
 #include "openfdcm/matching/searchstrategies/defaultsearch.h"
@@ -59,7 +60,8 @@ void run_test(float scene_ratio, BS::concurrency_t num_threads) {
         Mat22 best_match_rotation = matches[0].transform.block<2, 2>(0, 0);
         Point2 best_match_translation = matches[0].transform.block<2, 1>(0, 2);
 
-        REQUIRE(matches.size() == std::min(max_tmpl_lines, numberOfLines) * std::min(numberOfLines, max_scene_lines) * 2);
+        REQUIRE(matches.size() < std::min(max_tmpl_lines, numberOfLines) * std::min(numberOfLines, max_scene_lines) * 2);
+        REQUIRE_FALSE(matches.empty());
         REQUIRE(allClose(scene_transform.block<2, 2>(0, 0), best_match_rotation, 1e-5));
         REQUIRE(allClose(scene_transform.block<2, 1>(0, 2), best_match_translation, 1e0 * 1 / scene_ratio));
         REQUIRE(matches[0].tmplIdx == 0);
@@ -75,7 +77,8 @@ void run_test(float scene_ratio, BS::concurrency_t num_threads) {
         Mat22 best_match_rotation = matches[0].transform.block<2, 2>(0, 0);
         Point2 best_match_translation = matches[0].transform.block<2, 1>(0, 2);
 
-        REQUIRE(matches.size() == max_tmpl_lines * max_scene_lines * 2);
+        REQUIRE(matches.size() < max_tmpl_lines * max_scene_lines * 2);
+        REQUIRE_FALSE(matches.empty());
         REQUIRE(allClose(scene_transform.block<2, 2>(0, 0), best_match_rotation, 1e-5));
         REQUIRE(allClose(scene_transform.block<2, 1>(0, 2), best_match_translation, 1e0 * 1 / scene_ratio));
         REQUIRE(matches[0].tmplIdx == 0);
@@ -119,4 +122,57 @@ TEST_CASE("DefaultMatch") {
 TEST_CASE("Scale down scene") {
     run_test(0.3f, 1);
     run_test(0.3f, 2);
+}
+
+TEST_CASE("Consensus hypotheses require multiple supporting lines")
+{
+    const LineArray tmpl{
+            {0, 0},
+            {0, 0},
+            {10, 0},
+            {0, 10}};
+    const Mat23 sceneTransform{{0, -1, 30}, {1, 0, 20}};
+    const LineArray completeScene = transform(tmpl, sceneTransform);
+    const LineArray loneSceneLine = completeScene(Eigen::all, {0});
+    const Dt3CpuParameters parameters{30, 5.f, 2.2f};
+    const DefaultMatch matcher;
+    const DefaultSearch searcher{2, 5};
+    const DefaultOptimize optimizer{1};
+
+    const Dt3Cpu loneFeatureMap = buildCpuFeaturemap(loneSceneLine, parameters, nullptr);
+    REQUIRE(search(matcher, searcher, optimizer, loneFeatureMap, {tmpl}, loneSceneLine).empty());
+
+    const Dt3Cpu featureMap = buildCpuFeaturemap(completeScene, parameters, nullptr);
+    auto matches = search(matcher, searcher, optimizer, featureMap, {tmpl}, completeScene);
+    REQUIRE_FALSE(matches.empty());
+    sortMatches(matches);
+    REQUIRE(allClose(matches.front().transform, sceneTransform, 1e-5, 1e-3));
+}
+
+TEST_CASE("Consensus hypotheses are deterministic and scores equal direct DT3 evaluation")
+{
+    const LineArray tmpl = tests::createLines(8, 12);
+    const Mat23 sceneTransform{{0.8f, -0.6f, 17}, {0.6f, 0.8f, -9}};
+    const LineArray scene = transform(tmpl, sceneTransform);
+    const Dt3Cpu featureMap = buildCpuFeaturemap(scene, Dt3CpuParameters{30, 5.f, 2.2f}, nullptr);
+    const DefaultMatch matcher;
+    const DefaultSearch searcher{3, 5};
+    const DefaultOptimize optimizer{1};
+
+    const auto first = search(matcher, searcher, optimizer, featureMap, {tmpl}, scene);
+    const auto second = search(matcher, searcher, optimizer, featureMap, {tmpl}, scene);
+    REQUIRE(first.size() == second.size());
+    REQUIRE_FALSE(first.empty());
+
+    for (std::size_t index = 0; index < first.size(); ++index)
+    {
+        REQUIRE(first[index].tmplIdx == second[index].tmplIdx);
+        REQUIRE(first[index].score == second[index].score);
+        REQUIRE(first[index].transform == second[index].transform);
+
+        const LineArray evaluatedTemplate = transform(tmpl, first[index].transform);
+        const float directScore = evaluate(
+                featureMap, {evaluatedTemplate}, {{{0.f, 0.f}}}).at(0).at(0);
+        REQUIRE(first[index].score == Catch::Approx(directScore).margin(1e-4));
+    }
 }
