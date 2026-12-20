@@ -1,0 +1,392 @@
+/*
+MIT License
+
+Copyright (c) 2024 Innoptech
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#include "dt3gpu_kernels.h"
+
+#include <cuda_runtime.h>
+#include <math_constants.h>
+
+#include <cfloat>
+#include <cmath>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+namespace openfdcm::matching::detail
+{
+    namespace
+    {
+        constexpr int blockSize = 256;
+        constexpr int lowerEnvelopeBlockSize = 128;
+        constexpr int tileSize = 32;
+
+        void checkCuda(cudaError_t error, const char* operation)
+        {
+            if (error != cudaSuccess)
+                throw std::runtime_error(std::string{"CUDA DT3: "} + operation + ": " + cudaGetErrorString(error));
+        }
+
+        unsigned int gridSize(std::size_t workItems, int threads = blockSize)
+        {
+            return static_cast<unsigned int>((workItems + threads - 1) / threads);
+        }
+
+        __global__ void fillKernel(float* data, std::size_t count)
+        {
+            const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (index < count)
+                data[index] = FLT_MAX;
+        }
+
+        __global__ void scatterSeedsKernel(
+                float* data,
+                const std::int64_t* seeds,
+                std::size_t count,
+                std::size_t imageSize,
+                int width,
+                int height,
+                int* columnFlags)
+        {
+            const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (index >= count)
+                return;
+
+            const std::int64_t seed = seeds[index];
+            data[seed] = 0.f;
+            const std::size_t withinImage = static_cast<std::size_t>(seed) % imageSize;
+            const std::size_t orientation = static_cast<std::size_t>(seed) / imageSize;
+            const std::size_t x = withinImage / height;
+            atomicExch(columnFlags + orientation * width + x, 1);
+        }
+
+        __global__ void binaryColumnPassKernel(
+                float* data, int width, int height, int depth, const int* columnFlags)
+        {
+            const std::size_t column = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (column >= static_cast<std::size_t>(width) * depth || columnFlags[column] == 0)
+                return;
+
+            float* imageColumn = data + column * height;
+            int distance = height;
+            for (int q = 0; q < height; ++q)
+            {
+                if (imageColumn[q] == 0.f)
+                    distance = 0;
+                else
+                    ++distance;
+                imageColumn[q] = static_cast<float>(distance * distance);
+            }
+
+            distance = height;
+            for (int q = height - 1; q >= 0; --q)
+            {
+                if (imageColumn[q] == 0.f)
+                    distance = 0;
+                else
+                    ++distance;
+                const float candidate = static_cast<float>(distance * distance);
+                if (candidate < imageColumn[q])
+                    imageColumn[q] = candidate;
+            }
+        }
+
+        // Convert column-major (height, width) images to their contiguous transposes.
+        __global__ void transposeToRowsKernel(
+                const float* input, float* output, int width, int height)
+        {
+            __shared__ float tile[tileSize][tileSize + 1];
+            const std::size_t imageOffset = static_cast<std::size_t>(blockIdx.z) * width * height;
+
+            const int inputX = blockIdx.x * tileSize + threadIdx.x; // original y
+            const int inputY = blockIdx.y * tileSize + threadIdx.y; // original x
+            if (inputX < height && inputY < width)
+                tile[threadIdx.y][threadIdx.x] = input[imageOffset + static_cast<std::size_t>(inputY) * height + inputX];
+            __syncthreads();
+
+            const int outputX = blockIdx.y * tileSize + threadIdx.x; // original x
+            const int outputY = blockIdx.x * tileSize + threadIdx.y; // original y
+            if (outputX < width && outputY < height)
+                output[imageOffset + static_cast<std::size_t>(outputY) * width + outputX] =
+                        tile[threadIdx.x][threadIdx.y];
+        }
+
+        __device__ bool usesTransposedLineIntegral(const GpuLineIntegralParams& raster)
+        {
+            return fabsf(raster.rasterX) != 1.f && fabsf(raster.rasterY) == 1.f;
+        }
+
+        // The EDT and propagation stay in transposed layout. Before integration,
+        // materialize only orientations whose integral runs along original columns.
+        __global__ void transposeLineInputKernel(
+                const float* input, float* output, int width, int height,
+                const GpuLineIntegralParams* params)
+        {
+            if (usesTransposedLineIntegral(params[blockIdx.z]))
+                return;
+
+            __shared__ float tile[tileSize][tileSize + 1];
+            const std::size_t imageOffset = static_cast<std::size_t>(blockIdx.z) * width * height;
+            const int inputX = blockIdx.x * tileSize + threadIdx.x;
+            const int inputY = blockIdx.y * tileSize + threadIdx.y;
+            if (inputX < width && inputY < height)
+                tile[threadIdx.y][threadIdx.x] = input[imageOffset + static_cast<std::size_t>(inputY) * width + inputX];
+            __syncthreads();
+
+            const int outputX = blockIdx.y * tileSize + threadIdx.x;
+            const int outputY = blockIdx.x * tileSize + threadIdx.y;
+            if (outputX < height && outputY < width)
+                output[imageOffset + static_cast<std::size_t>(outputY) * height + outputX] =
+                        tile[threadIdx.x][threadIdx.y];
+        }
+
+        // Return orientations integrated in transposed storage to the original layout.
+        __global__ void transposeLineResultsKernel(
+                const float* input, float* output, int width, int height,
+                const GpuLineIntegralParams* params)
+        {
+            if (!usesTransposedLineIntegral(params[blockIdx.z]))
+                return;
+
+            __shared__ float tile[tileSize][tileSize + 1];
+            const std::size_t imageOffset = static_cast<std::size_t>(blockIdx.z) * width * height;
+            const int inputX = blockIdx.x * tileSize + threadIdx.x;
+            const int inputY = blockIdx.y * tileSize + threadIdx.y;
+            if (inputX < width && inputY < height)
+                tile[threadIdx.y][threadIdx.x] = input[imageOffset + static_cast<std::size_t>(inputY) * width + inputX];
+            __syncthreads();
+
+            const int outputX = blockIdx.y * tileSize + threadIdx.x;
+            const int outputY = blockIdx.x * tileSize + threadIdx.y;
+            if (outputX < height && outputY < width)
+                output[imageOffset + static_cast<std::size_t>(outputY) * height + outputX] =
+                        tile[threadIdx.x][threadIdx.y];
+        }
+
+        __global__ void lowerEnvelopePassKernel(
+                float* data,
+                int width,
+                int height,
+                int firstOrientation,
+                int batchSize,
+                int* envelopeIndices,
+                float* envelopeBoundaries)
+        {
+            const std::size_t localColumn = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (localColumn >= static_cast<std::size_t>(batchSize) * height)
+                return;
+
+            const int orientation = firstOrientation + static_cast<int>(localColumn / height);
+            const int row = static_cast<int>(localColumn % height);
+            float* rowData = data + (static_cast<std::size_t>(orientation) * height + row) * width;
+            const std::size_t columnCount = static_cast<std::size_t>(batchSize) * height;
+            int* v = envelopeIndices + localColumn;
+            float* z = envelopeBoundaries + localColumn;
+
+            int k = 0;
+            v[0] = 0;
+            z[0] = -CUDART_INF_F;
+            z[columnCount] = CUDART_INF_F;
+            for (int q = 1; q < width; ++q)
+            {
+                while (true)
+                {
+                    const int vk = v[static_cast<std::size_t>(k) * columnCount];
+                    const float numerator = __fsub_rn(
+                            __fsub_rn(
+                                    __fadd_rn(rowData[q], static_cast<float>(q * q)),
+                                    rowData[vk]),
+                            static_cast<float>(vk * vk));
+                    const float s = __fdiv_rn(numerator, static_cast<float>(2 * q - 2 * vk));
+                    if (s > z[static_cast<std::size_t>(k) * columnCount])
+                    {
+                        ++k;
+                        v[static_cast<std::size_t>(k) * columnCount] = q;
+                        z[static_cast<std::size_t>(k) * columnCount] = s;
+                        z[static_cast<std::size_t>(k + 1) * columnCount] = CUDART_INF_F;
+                        break;
+                    }
+                    --k;
+                }
+            }
+
+            k = 0;
+            for (int q = 0; q < width; ++q)
+            {
+                while (z[static_cast<std::size_t>(k + 1) * columnCount] < static_cast<float>(q))
+                    ++k;
+                const int vk = v[static_cast<std::size_t>(k) * columnCount];
+                const int delta = q - vk;
+                rowData[q] = __fadd_rn(rowData[vk], static_cast<float>(delta * delta));
+            }
+        }
+
+        __global__ void sqrtKernel(float* data, std::size_t count)
+        {
+            const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (index < count)
+                data[index] = __fsqrt_rn(data[index]);
+        }
+
+        __global__ void orientationStepKernel(
+                float* data,
+                std::size_t imageSize,
+                int source,
+                int destination,
+                float scaledAngle)
+        {
+            const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (index >= imageSize)
+                return;
+
+            float* destinationImage = data + static_cast<std::size_t>(destination) * imageSize;
+            const float* sourceImage = data + static_cast<std::size_t>(source) * imageSize;
+            const float candidate = __fadd_rn(sourceImage[index], scaledAngle);
+            if (candidate < destinationImage[index])
+                destinationImage[index] = candidate;
+        }
+
+        __global__ void lineIntegralKernel(
+                float* data,
+                float* transpose,
+                int width,
+                int height,
+                const GpuLineIntegralParams* params)
+        {
+            const int orientation = blockIdx.x;
+            const GpuLineIntegralParams originalRaster = params[orientation];
+            const bool direct = fabsf(originalRaster.rasterX) == 1.f;
+            if (!direct && !usesTransposedLineIntegral(originalRaster))
+                return;
+
+            const GpuLineIntegralParams raster = direct
+                    ? originalRaster
+                    : GpuLineIntegralParams{originalRaster.rasterY, originalRaster.rasterX};
+            const int imageWidth = direct ? width : height;
+            const int imageHeight = direct ? height : width;
+            float* image = (direct ? data : transpose) +
+                    static_cast<std::size_t>(orientation) * width * height;
+
+            const int startX = raster.rasterX < 0.f ? imageWidth - 1 : 0;
+            const int stepX = static_cast<int>(raster.rasterX);
+            int previousX = startX;
+            for (int i = 1; i < imageWidth; ++i)
+            {
+                const int currentX = startX + i * stepX;
+                const int deltaY = static_cast<int>(roundf(i * raster.rasterY)) -
+                        static_cast<int>(roundf((i - 1) * raster.rasterY));
+                const int y1 = deltaY > 0 ? deltaY : 0;
+                const int y2 = deltaY < 0 ? -deltaY : 0;
+                const int length = imageHeight - (deltaY < 0 ? -deltaY : deltaY);
+                for (int y = threadIdx.x; y < length; y += blockDim.x)
+                {
+                    const int destination = currentX * imageHeight + y1 + y;
+                    const int source = previousX * imageHeight + y2 + y;
+                    image[destination] = __fadd_rn(image[destination], image[source]);
+                }
+                previousX = currentX;
+                __syncthreads();
+            }
+        }
+    }
+
+    void gpuDistanceTransform(
+            float* data,
+            float* transpose,
+            const std::int64_t* seeds,
+            std::size_t seedCount,
+            int width,
+            int height,
+            int depth,
+            int orientationBatch,
+            int* envelopeIndices,
+            float* envelopeBoundaries)
+    {
+        const std::size_t imageSize = static_cast<std::size_t>(width) * height;
+        const std::size_t valueCount = imageSize * depth;
+        fillKernel<<<gridSize(valueCount), blockSize>>>(data, valueCount);
+        checkCuda(cudaMemsetAsync(envelopeIndices, 0, static_cast<std::size_t>(width) * depth * sizeof(int)),
+                  "column-flag initialization");
+        if (seedCount != 0)
+            scatterSeedsKernel<<<gridSize(seedCount), blockSize>>>(
+                    data, seeds, seedCount, imageSize, width, height, envelopeIndices);
+        binaryColumnPassKernel<<<gridSize(static_cast<std::size_t>(width) * depth), blockSize>>>(
+                data, width, height, depth, envelopeIndices);
+
+        const dim3 block(tileSize, tileSize);
+        const dim3 transposeGrid(
+                (height + tileSize - 1) / tileSize,
+                (width + tileSize - 1) / tileSize,
+                depth);
+        transposeToRowsKernel<<<transposeGrid, block>>>(data, transpose, width, height);
+
+        for (int first = 0; first < depth; first += orientationBatch)
+        {
+            const int batch = first + orientationBatch <= depth ? orientationBatch : depth - first;
+            const std::size_t workItems = static_cast<std::size_t>(batch) * height;
+            lowerEnvelopePassKernel<<<gridSize(workItems, lowerEnvelopeBlockSize), lowerEnvelopeBlockSize>>>(
+                    transpose, width, height, first, batch, envelopeIndices, envelopeBoundaries);
+        }
+        // Keep the square-root EDT in transposed layout for orientation propagation.
+        sqrtKernel<<<gridSize(valueCount), blockSize>>>(transpose, valueCount);
+        checkCuda(cudaGetLastError(), "distance-transform kernel launch");
+        checkCuda(cudaStreamSynchronize(nullptr), "distance-transform synchronization");
+    }
+
+    void gpuPropagateOrientation(
+            float* data,
+            std::size_t imageSize,
+            const GpuPropagationStep* steps,
+            std::size_t stepCount)
+    {
+        const unsigned int grid = gridSize(imageSize);
+        for (std::size_t i = 0; i < stepCount; ++i)
+        {
+            const auto& step = steps[i];
+            orientationStepKernel<<<grid, blockSize>>>(
+                    data, imageSize, step.source, step.destination, step.scaledAngle);
+        }
+        checkCuda(cudaGetLastError(), "orientation-propagation kernel launch");
+        checkCuda(cudaStreamSynchronize(nullptr), "orientation-propagation synchronization");
+    }
+
+    void gpuLineIntegral(
+            float* data,
+            float* transpose,
+            int width,
+            int height,
+            int depth,
+            const GpuLineIntegralParams* params)
+    {
+        const dim3 block(tileSize, tileSize);
+        const dim3 transposeGrid(
+                (width + tileSize - 1) / tileSize,
+                (height + tileSize - 1) / tileSize,
+                depth);
+        transposeLineInputKernel<<<transposeGrid, block>>>(transpose, data, width, height, params);
+        lineIntegralKernel<<<depth, blockSize>>>(data, transpose, width, height, params);
+        transposeLineResultsKernel<<<transposeGrid, block>>>(transpose, data, width, height, params);
+        checkCuda(cudaGetLastError(), "line-integral kernel launch");
+        checkCuda(cudaStreamSynchronize(nullptr), "line-integral synchronization");
+    }
+}
