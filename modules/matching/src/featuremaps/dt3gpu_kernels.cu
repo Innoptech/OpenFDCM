@@ -308,6 +308,38 @@ namespace openfdcm::matching::detail
                 __syncthreads();
             }
         }
+
+        __global__ void evaluateKernel(
+                const float* featuremap,
+                std::size_t imageSize,
+                int height,
+                const GpuEvaluationLine* lines,
+                const GpuEvaluationCandidate* candidates,
+                std::size_t candidateCount,
+                float* scores)
+        {
+            const std::size_t candidateIndex = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (candidateIndex >= candidateCount)
+                return;
+
+            const GpuEvaluationCandidate candidate = candidates[candidateIndex];
+            float score = 0.f;
+            for (int i = 0; i < candidate.lineCount; ++i)
+            {
+                const GpuEvaluationLine line = lines[candidate.firstLine + i];
+                const int x1 = __float2int_rz(__fadd_rn(line.x1, candidate.translationX));
+                const int y1 = __float2int_rz(__fadd_rn(line.y1, candidate.translationY));
+                const int x2 = __float2int_rz(__fadd_rn(line.x2, candidate.translationX));
+                const int y2 = __float2int_rz(__fadd_rn(line.y2, candidate.translationY));
+                const std::size_t orientationOffset = static_cast<std::size_t>(line.orientation) * imageSize;
+                const float lookup1 = featuremap[orientationOffset +
+                        static_cast<std::size_t>(x1) * height + y1];
+                const float lookup2 = featuremap[orientationOffset +
+                        static_cast<std::size_t>(x2) * height + y2];
+                score = __fadd_rn(score, fabsf(__fsub_rn(lookup1, lookup2)));
+            }
+            scores[candidateIndex] = score;
+        }
     }
 
     void gpuDistanceTransform(
@@ -388,5 +420,22 @@ namespace openfdcm::matching::detail
         transposeLineResultsKernel<<<transposeGrid, block>>>(transpose, data, width, height, params);
         checkCuda(cudaGetLastError(), "line-integral kernel launch");
         checkCuda(cudaStreamSynchronize(nullptr), "line-integral synchronization");
+    }
+
+    void gpuEvaluate(
+            const float* featuremap,
+            std::size_t imageSize,
+            int height,
+            const GpuEvaluationLine* lines,
+            const GpuEvaluationCandidate* candidates,
+            std::size_t candidateCount,
+            float* scores)
+    {
+        if (candidateCount == 0)
+            return;
+        evaluateKernel<<<gridSize(candidateCount), blockSize>>>(
+                featuremap, imageSize, height, lines, candidates, candidateCount, scores);
+        checkCuda(cudaGetLastError(), "evaluation kernel launch");
+        checkCuda(cudaStreamSynchronize(nullptr), "evaluation synchronization");
     }
 }

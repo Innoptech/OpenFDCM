@@ -43,6 +43,23 @@ namespace openfdcm::matching::detail
         float rasterY;
     };
 
+    struct GpuEvaluationLine
+    {
+        float x1;
+        float y1;
+        float x2;
+        float y2;
+        int orientation;
+    };
+
+    struct GpuEvaluationCandidate
+    {
+        int firstLine;
+        int lineCount;
+        float translationX;
+        float translationY;
+    };
+
     // The completed square-root EDT is returned in `transpose`; `data` is scratch.
     void gpuDistanceTransform(
             float* data,
@@ -69,6 +86,15 @@ namespace openfdcm::matching::detail
             int height,
             int depth,
             const GpuLineIntegralParams* params);
+
+    void gpuEvaluate(
+            const float* featuremap,
+            std::size_t imageSize,
+            int height,
+            const GpuEvaluationLine* lines,
+            const GpuEvaluationCandidate* candidates,
+            std::size_t candidateCount,
+            float* scores);
 }
 
 #endif // OPENFDCM_DT3GPU_KERNELS_H
