@@ -51,6 +51,19 @@ namespace openfdcm::matching {
     std::vector<std::vector<float>> evaluate(const T& featuremap, const std::vector<core::LineArray>& templates,
                                              const std::vector<std::vector<core::Point2>>& translations);
 
+    /**
+     * @brief Indicate whether batched evaluation is substantially cheaper than repeated small calls
+     * @tparam T The specialized featuremap type
+     * @param featuremap The given featuremap
+     * @return True when strategies should batch candidates across templates
+     */
+    template<IsFeatureMapInstance T>
+    [[nodiscard]] inline bool prefersBatchedEvaluation(const T& featuremap) noexcept
+    {
+        (void)featuremap;
+        return false;
+    }
+
 
     namespace detail
     {
@@ -63,6 +76,7 @@ namespace openfdcm::matching {
             minmaxTranslation(const core::LineArray& tmpl, core::Point2 const& align_vec) const = 0;
             [[nodiscard]] virtual std::vector<std::vector<float>> evaluate(const std::vector<core::LineArray>& templates,
                                                               const std::vector<std::vector<core::Point2>>& translations) const = 0;
+            [[nodiscard]] virtual bool prefersBatchedEvaluation() const noexcept = 0;
         };
 
         template<IsFeatureMapInstance T>
@@ -88,6 +102,11 @@ namespace openfdcm::matching {
             [[nodiscard]] std::vector<std::vector<float>> evaluate(const std::vector<core::LineArray>& templates,
                                                       const std::vector<std::vector<core::Point2>>& translations) const final {
                 return openfdcm::matching::evaluate(object, templates, translations);
+            }
+
+            [[nodiscard]] bool prefersBatchedEvaluation() const noexcept final
+            {
+                return openfdcm::matching::prefersBatchedEvaluation(object);
             }
 
             T object;
@@ -120,6 +139,13 @@ namespace openfdcm::matching {
         [[nodiscard]] auto evaluate(const std::vector<core::LineArray>& templates,
                                     const std::vector<std::vector<core::Point2>>& translations) const {
             return pimpl->evaluate(templates, translations);
+        }
+
+        /// True when one batched evaluate() call is much cheaper than many small
+        /// ones (device-resident maps). Strategies use it to pick their schedule.
+        [[nodiscard]] bool prefersBatchedEvaluation() const noexcept
+        {
+            return pimpl->prefersBatchedEvaluation();
         }
     };
 
@@ -159,6 +185,16 @@ namespace openfdcm::matching {
     inline std::vector<std::vector<float>> evaluate(const FeatureMap& featuremap, const std::vector<core::LineArray>& templates,
                                        const std::vector<std::vector<core::Point2>>& translations) {
         return featuremap.evaluate(templates, translations);
+    }
+
+    /**
+     * @brief Indicate whether strategies should batch candidates across templates
+     * @param featuremap The given featuremap
+     * @return True when batched evaluation is substantially cheaper
+     */
+    [[nodiscard]] inline bool prefersBatchedEvaluation(const FeatureMap& featuremap) noexcept
+    {
+        return featuremap.prefersBatchedEvaluation();
     }
 
 } //namespace openfdcm::matching

@@ -60,6 +60,7 @@ namespace openfdcm::matching {
         [[nodiscard]] auto getSceneTranslation() const {return sceneTranslation_;}
         [[nodiscard]] auto getFeatureSize() const {return featureSize_;}
         [[nodiscard]] auto& getDt3Map() const {return dt3map_;}
+        [[nodiscard]] bool prefersBatchedEvaluation() const noexcept { return false; }
     };
 
     namespace detail
@@ -168,6 +169,12 @@ namespace openfdcm::matching {
     template<>
     inline core::Size getFeatureSize(const Dt3Cpu& featuremap) noexcept {
         return featuremap.getFeatureSize();
+    }
+
+    template<>
+    [[nodiscard]] inline bool prefersBatchedEvaluation<Dt3Cpu>(const Dt3Cpu& featuremap) noexcept
+    {
+        return featuremap.prefersBatchedEvaluation();
     }
 
     /**

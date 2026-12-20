@@ -25,12 +25,17 @@ SOFTWARE.
 #ifndef OPENFDCM_OPTIMIZERSTRATEGIES_INDULGENTOPTIMIZE_H
 #define OPENFDCM_OPTIMIZERSTRATEGIES_INDULGENTOPTIMIZE_H
 #include "openfdcm/matching/optimizestrategies/defaultoptimize.h"
+#include "openfdcm/matching/optimizestrategies/linesearch.h"
 
 namespace openfdcm::matching {
     class IndulgentOptimize : public OptimizeStrategyInstance
     {
         uint32_t indulgentNumberOfPassthroughs_;
         std::shared_ptr<BS::thread_pool> threadPool_;
+        mutable detail::LineSearchWorkspace workspace_;
+
+        friend struct detail::LineSearchAccess;
+
     public:
         IndulgentOptimize(uint32_t indulgentNumberOfPassthroughs,
                           std::shared_ptr<BS::thread_pool> pool = std::make_shared<BS::thread_pool>()) :

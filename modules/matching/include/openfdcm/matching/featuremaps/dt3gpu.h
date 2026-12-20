@@ -72,6 +72,7 @@ namespace openfdcm::matching
 
         [[nodiscard]] core::Point2 getSceneTranslation() const noexcept;
         [[nodiscard]] core::Size getFeatureSize() const noexcept;
+        [[nodiscard]] bool prefersBatchedEvaluation() const noexcept { return true; }
 
         /** Return the number of bytes occupied by the device-resident map. */
         [[nodiscard]] std::size_t getDeviceMapSize() const noexcept;
@@ -101,6 +102,12 @@ namespace openfdcm::matching
     template<>
     inline core::Size getFeatureSize(const Dt3Gpu& featuremap) noexcept {
         return featuremap.getFeatureSize();
+    }
+
+    template<>
+    [[nodiscard]] inline bool prefersBatchedEvaluation<Dt3Gpu>(const Dt3Gpu& featuremap) noexcept
+    {
+        return featuremap.prefersBatchedEvaluation();
     }
 
     template<>
