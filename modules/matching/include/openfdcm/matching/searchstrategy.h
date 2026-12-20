@@ -24,21 +24,46 @@ SOFTWARE.
 
 #ifndef OPENFDCM_SEARCHSTRATEGY_H
 #define OPENFDCM_SEARCHSTRATEGY_H
+#include <algorithm>
 #include <memory>
 #include "openfdcm/core/math.h"
 
 namespace openfdcm::matching
 {
+    /// Inclusive bounds for uniform image-scale hypotheses.
+    /// The default is the legacy rigid search.
+    struct ScaleRange
+    {
+        float minimum{1.f};
+        float maximum{1.f};
+
+        [[nodiscard]] bool isUnit() const noexcept
+        {
+            return minimum == 1.f && maximum == 1.f;
+        }
+
+        [[nodiscard]] float clamp(float scale) const noexcept
+        {
+            return std::clamp(scale, minimum, maximum);
+        }
+    };
+
     class SearchCombination {
     public:
-        SearchCombination(size_t const tmpl_idx, size_t const scene_idx) : tmpl_idx_{tmpl_idx}, scene_idx_{scene_idx}
+        SearchCombination(size_t const tmpl_idx, size_t const scene_idx, float const scale = 1.f)
+                : tmpl_idx_{tmpl_idx}, scene_idx_{scene_idx}, scale_{scale}
         {}
         [[nodiscard]] size_t getTmplLineIdx() const noexcept {return tmpl_idx_;}
         [[nodiscard]] size_t getSceneLineIdx() const noexcept {return scene_idx_;}
+        [[nodiscard]] float getScale() const noexcept {return scale_;}
     private:
         size_t tmpl_idx_, scene_idx_;
+        float scale_;
     };
 
+    // Line-pair identity used by existing search tests and deduplication. The
+    // scale is a hypothesis attribute and is intentionally compared by callers
+    // that need to distinguish scale hypotheses.
     inline bool operator==(SearchCombination const& rhs, SearchCombination const& lhs)
     {
         return rhs.getSceneLineIdx() == lhs.getSceneLineIdx() and rhs.getTmplLineIdx() == lhs.getTmplLineIdx();
@@ -77,6 +102,7 @@ namespace openfdcm::matching
             [[nodiscard]] virtual std::unique_ptr<SearchStrategyConcept> clone() const = 0;
             [[nodiscard]] virtual std::vector<SearchCombination> establishSearchStrategy(
                     core::LineArray const& tmpl_lines, core::LineArray const& scene_lines) const = 0;
+            [[nodiscard]] virtual ScaleRange getScaleRange() const { return {}; }
         };
 
         template<IsSearchStrategyInstance T>
@@ -94,6 +120,14 @@ namespace openfdcm::matching
                     core::LineArray const& tmpl_lines, core::LineArray const& scene_lines) const final
             {
                 return openfdcm::matching::establishSearchStrategy(object, tmpl_lines, scene_lines);
+            }
+
+            [[nodiscard]] ScaleRange getScaleRange() const final
+            {
+                if constexpr (requires(T const& strategy) { strategy.getScaleRange(); })
+                    return object.getScaleRange();
+                else
+                    return {};
             }
 
             T object;
@@ -120,6 +154,11 @@ namespace openfdcm::matching
                 core::LineArray const& tmpl_lines, core::LineArray const& scene_lines) const
         {
             return this->pimpl->establishSearchStrategy(tmpl_lines, scene_lines);
+        }
+
+        [[nodiscard]] ScaleRange getScaleRange() const
+        {
+            return this->pimpl->getScaleRange();
         }
     };
 

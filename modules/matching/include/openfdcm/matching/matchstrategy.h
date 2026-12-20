@@ -36,11 +36,44 @@ namespace openfdcm::matching
     {
         int tmplIdx;
         float score;
+        // Rigid image pose consumed by pose-estimation clients. Scale is kept
+        // separately so this matrix remains a proper rotation plus translation.
         core::Mat23 transform;
+        float scale{1.f};
+        core::Point2 scaleCenter{0.f, 0.f};
 
         Match(int _tmplIdx, float _score, core::Mat23 _transform)
         : tmplIdx{_tmplIdx}, score{_score}, transform{std::move(_transform)}
         {}
+
+        /// Similarity transform used for DT3 evaluation of this match.
+        [[nodiscard]] core::Mat23 imageTransform() const noexcept
+        {
+            if (scale == 1.f)
+                return transform;
+
+            core::Mat23 result{};
+            result.block<2, 2>(0, 0) = scale * transform.block<2, 2>(0, 0);
+            result.block<2, 1>(0, 2) = transform.block<2, 1>(0, 2)
+                    + (1.f - scale) * (transform.block<2, 2>(0, 0) * scaleCenter);
+            return result;
+        }
+
+        /// Store a similarity while retaining a rigid pose for downstream rays.
+        void setImageTransform(core::Mat23 const& imageTransform, float imageScale,
+                               core::Point2 const& imageScaleCenter) noexcept
+        {
+            scale = imageScale;
+            scaleCenter = imageScaleCenter;
+            if (scale == 1.f) {
+                transform = imageTransform;
+                return;
+            }
+
+            transform.block<2, 2>(0, 0) = imageTransform.block<2, 2>(0, 0) / scale;
+            transform.block<2, 1>(0, 2) = imageTransform.block<2, 1>(0, 2)
+                    - (1.f - scale) * (transform.block<2, 2>(0, 0) * scaleCenter);
+        }
     };
 
     inline bool operator<(const Match& lhs, const Match& rhs) noexcept{ return lhs.score < rhs.score; }

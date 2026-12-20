@@ -59,6 +59,18 @@ TEMPLATE_TEST_CASE("PenaltyStrategy Test", "[penalty]", DefaultPenalty, Exponent
         std::vector<Match> const &penalized_matches = penalize(penalty, original_matches, lengths);
         REQUIRE_FALSE(std::isnan(penalized_matches.front().score));
     }
+    SECTION("Preserve scale metadata")
+    {
+        Match scaled{0, 10.f, Mat23{{1.f, 0.f, 2.f}, {0.f, 1.f, 3.f}}};
+        scaled.setImageTransform(
+                Mat23{{1.1f, 0.f, 2.f}, {0.f, 1.1f, 3.f}}, 1.1f, {4.f, 5.f});
+        const std::vector<Match> originalMatches{scaled};
+        const auto penalized = penalize(penalty, originalMatches, {20.f});
+        REQUIRE(penalized.size() == 1);
+        REQUIRE(penalized.front().scale == scaled.scale);
+        REQUIRE(penalized.front().scaleCenter == scaled.scaleCenter);
+        REQUIRE(penalized.front().imageTransform() == scaled.imageTransform());
+    }
     SECTION("Penalize with inconsistent templatelengths")
     {
         LineArray tmpl = tests::createLines(4, 4);

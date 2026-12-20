@@ -23,6 +23,7 @@ SOFTWARE.
  */
 
 #include "openfdcm/matching/penaltystrategies/defaultpenalty.h"
+#include <utility>
 
 namespace openfdcm::matching
 {
@@ -37,7 +38,9 @@ namespace openfdcm::matching
                 size_t const tmpl_idx = match.tmplIdx;
                 auto len = std::max(templatelengths.at(tmpl_idx), 1e-6f);
                 float const applied_score = match.score/len;
-                applied_penalty.push_back(Match{int(tmpl_idx), applied_score, match.transform});
+                Match penalized = match;
+                penalized.score = applied_score;
+                applied_penalty.push_back(std::move(penalized));
             }
         } catch (const std::out_of_range& e)
         {

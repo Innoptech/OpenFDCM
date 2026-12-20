@@ -195,3 +195,32 @@ TEST_CASE("ConcentricRangeStrategy", "[openfdcm::matching]"){
         }
     }
 }
+
+TEST_CASE("Search strategies expose bounded scale hypotheses", "[openfdcm::matching]")
+{
+    const SearchStrategy rigid = DefaultSearch{2, 2};
+    REQUIRE(rigid.getScaleRange().isUnit());
+
+    const SearchStrategy scaled = ConcentricRangeStrategy{2, 2, {0.f, 0.f}, 0.f, 10.f};
+    REQUIRE(scaled.getScaleRange().minimum == 0.75f);
+    REQUIRE(scaled.getScaleRange().maximum == 1.25f);
+
+    const ConcentricRangeStrategy custom{2, 2, {0.f, 0.f}, 0.f, 10.f, {0.9f, 1.1f}};
+    REQUIRE(custom.getScaleRange().clamp(0.8f) == 0.9f);
+    REQUIRE(custom.getScaleRange().clamp(1.2f) == 1.1f);
+
+    const LineArray tmpl{{0.f}, {0.f}, {2.f}, {0.f}};
+    const LineArray scene{{10.f}, {0.f}, {14.f}, {0.f}};
+    const ConcentricRangeStrategy ratioSearch{
+            1, 1, {0.f, 0.f}, 0.f, std::numeric_limits<float>::infinity(), {0.5f, 3.f}};
+    const auto combinations = establishSearchStrategy(ratioSearch, tmpl, scene);
+    REQUIRE(combinations.size() == 1);
+    REQUIRE(combinations.front().getScale() == 2.f);
+
+    REQUIRE_THROWS_AS(
+            (ConcentricRangeStrategy{2, 2, {0.f, 0.f}, 0.f, 10.f, {0.f, 1.f}}),
+            std::invalid_argument);
+    REQUIRE_THROWS_AS(
+            (ConcentricRangeStrategy{2, 2, {0.f, 0.f}, 0.f, 10.f, {1.2f, 1.1f}}),
+            std::invalid_argument);
+}

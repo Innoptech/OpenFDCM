@@ -33,6 +33,8 @@ namespace openfdcm::matching
         struct ProvisionalHypothesis
         {
             std::size_t seedIndex;
+            float scale{1.f};
+            core::Point2 scaleCenter{0.f, 0.f};
         };
 
         struct ConsensusCandidate
@@ -54,6 +56,8 @@ namespace openfdcm::matching
             std::vector<core::LineArray> currentTemplates;
             std::vector<core::Mat23> currentTransforms;
             std::vector<float> currentScores;
+            std::vector<float> currentScales;
+            std::vector<core::Point2> currentScaleCenters;
         };
 
         /// Rescore all matches bilinearly, then refine the best four poses.
@@ -94,7 +98,8 @@ namespace openfdcm::matching
 
     /// DT3-guided consensus matching. Provisional line-pair seeds are shortlisted
     /// by their batched score, optimized, and returned only when at least two
-    /// template lines support the same optimized pose.
+    /// template lines support the same optimized pose. Single-view concentric
+    /// searches add a line-length-derived scale pass after the rigid pass.
     class DefaultMatch : public MatchStrategyInstance
     {
     public:

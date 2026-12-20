@@ -54,7 +54,13 @@ namespace openfdcm::matching
             const size_t closest_scene_idx = core::binarySearch(sorted_scene_len, tmpl_lengths(*it), std::greater{});
             const CenteredRange& range = getCenteredRange(
                     closest_scene_idx, sorted_scene_len.size(), strategy.getMaxSceneLines());
-            for(size_t i{range.begin};i<range.end;++i) combinations.emplace_back(*it, initial_sorted_filtered_scene_idx.at(i));
+            for(size_t i{range.begin};i<range.end;++i) {
+                const float templateLength = tmpl_lengths(*it);
+                const float scale = templateLength > 0.f
+                        ? strategy.getScaleRange().clamp(sorted_scene_len(i) / templateLength)
+                        : 1.f;
+                combinations.emplace_back(*it, initial_sorted_filtered_scene_idx.at(i), scale);
+            }
         }
         return combinations;
     }

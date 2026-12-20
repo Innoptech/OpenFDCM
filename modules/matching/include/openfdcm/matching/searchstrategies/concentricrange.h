@@ -25,13 +25,15 @@ SOFTWARE.
 #ifndef OPENFDCM_CONCENTRICRANGE_H
 #define OPENFDCM_CONCENTRICRANGE_H
 #include "openfdcm/matching/searchstrategies/defaultsearch.h"
+#include <stdexcept>
 
 namespace openfdcm::matching
 {
     /**
      *  ConcentricRangeStrategy establish a search strategy for which each N longest template lines
      *  are matched against the M most similar scene lines in terms of length where all the scene lines
-     *  are filtered given their position from the center of the image.
+     *  are filtered given their position from the center of the image. Each
+     *  combination also carries a bounded scale estimated from the line-length ratio.
      */
     class ConcentricRangeStrategy : public SearchStrategyInstance
     {
@@ -43,23 +45,31 @@ namespace openfdcm::matching
          * @param center_position The position of the center of the image
          * @param low_boundary The lower bound of the radius
          * @param high_boundary The higher bound of the radius
+         * @param scale_range Inclusive bounds for line-length-derived image-scale hypotheses
          */
         ConcentricRangeStrategy(size_t const max_tmpl_lines, size_t const max_scene_lines,
-                                core::Point2 center_position, float const low_boundary, float const high_boundary)
+                                core::Point2 center_position, float const low_boundary, float const high_boundary,
+                                ScaleRange const scale_range = {0.75f, 1.25f})
                 : max_tmpl_lines_{max_tmpl_lines}, max_scene_lines_{max_scene_lines},
-                  center_position_{std::move(center_position)}, low_boundary_{low_boundary}, high_boundary_{high_boundary}
-        {}
+                  center_position_{std::move(center_position)}, low_boundary_{low_boundary}, high_boundary_{high_boundary},
+                  scale_range_{scale_range}
+        {
+            if (scale_range_.minimum <= 0.f || scale_range_.maximum < scale_range_.minimum)
+                throw std::invalid_argument{"ConcentricRangeStrategy requires a positive, ordered scale range"};
+        }
 
         [[nodiscard]] size_t getMaxTmplLines() const noexcept {return max_tmpl_lines_;}
         [[nodiscard]] size_t getMaxSceneLines() const noexcept {return max_scene_lines_;}
         [[nodiscard]] core::Point2 getCenterPosition() const noexcept {return center_position_;}
         [[nodiscard]] float getLowBoundary() const noexcept {return low_boundary_;}
         [[nodiscard]] float getHighBoundary() const noexcept {return high_boundary_;}
+        [[nodiscard]] ScaleRange getScaleRange() const noexcept {return scale_range_;}
 
     private:
         size_t max_tmpl_lines_, max_scene_lines_;
         core::Point2 center_position_;
         float low_boundary_, high_boundary_;
+        ScaleRange scale_range_;
     };
 
     /**

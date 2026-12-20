@@ -27,6 +27,7 @@ SOFTWARE.
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <numeric>
 
@@ -51,7 +52,7 @@ namespace openfdcm::matching
         constexpr std::size_t consensusFinalistCount = 4;
         constexpr std::size_t maximumHypothesesPerTemplate = 4;
         // Coarse hypothesis generation stays on the integer evaluator. Only the
-        // best returned poses receive this bounded, five-scale local refinement.
+        // best returned poses receive this bounded, five-level local refinement.
         constexpr std::size_t refinedMatchCount = 4;
         constexpr int refinementLevelCount = 5;
         constexpr float initialTranslationStep = 0.5f;
@@ -68,6 +69,25 @@ namespace openfdcm::matching
                     : 0.f;
         }
 
+        [[nodiscard]] Point2 templateCenter(LineArray const& tmpl) noexcept
+        {
+            if (tmpl.cols() == 0)
+                return {0.f, 0.f};
+            const auto points = tmpl.reshaped(2, tmpl.cols() * 2);
+            return (points.rowwise().minCoeff() + points.rowwise().maxCoeff()) / 2.f;
+        }
+
+        [[nodiscard]] Mat23 scaleAlignment(
+                Line const& templateLine, Line const& sceneLine,
+                Mat23 const& rigidTransform, float scale) noexcept
+        {
+            Mat23 result{};
+            result.block<2, 2>(0, 0) = scale * rigidTransform.block<2, 2>(0, 0);
+            result.block<2, 1>(0, 2) = getCenter(sceneLine)
+                    - result.block<2, 2>(0, 0) * getCenter(templateLine);
+            return result;
+        }
+
         // Line pairs are only provisional seeds. A seed becomes a match only
         // after optimization and independent support from multiple DT3 lines.
         void generateProvisionalHypotheses(
@@ -75,6 +95,7 @@ namespace openfdcm::matching
                 FeatureMap const& featuremap,
                 std::vector<LineArray> const& templates,
                 LineArray const& scene,
+                const bool useScaleHypotheses,
                 detail::ConsensusWorkspace& workspace)
         {
             workspace.alignedTemplates.clear();
@@ -88,6 +109,7 @@ namespace openfdcm::matching
             for (std::size_t templateIndex = 0; templateIndex < templates.size(); ++templateIndex)
             {
                 const auto& tmpl = templates[templateIndex];
+                const Point2 scaleCenter = useScaleHypotheses ? templateCenter(tmpl) : Point2{0.f, 0.f};
                 workspace.seedCombinations = establishSearchStrategy(searcher, tmpl, scene);
                 std::size_t seedIndex = 0;
                 for (SearchCombination const& combination : workspace.seedCombinations)
@@ -98,21 +120,26 @@ namespace openfdcm::matching
                             scene, static_cast<long>(combination.getSceneLineIdx()));
                     if (getLength(templateLine)(0) == 0.f || getLength(sceneLine)(0) == 0.f)
                         continue;
+                    const float scale = useScaleHypotheses ? combination.getScale() : 1.f;
+                    if (useScaleHypotheses && scale == 1.f)
+                        continue;
 
-                    for (Mat23 const& transform : align(templateLine, sceneLine))
+                    for (Mat23 const& rigidTransform : align(templateLine, sceneLine))
                     {
+                        const Mat23 imageTransform = scale == 1.f ? rigidTransform : scaleAlignment(
+                                templateLine, sceneLine, rigidTransform, scale);
                         const Point2 alignment = normalize(sceneLine);
-                        const LineArray alignedTemplate = core::transform(tmpl, transform);
+                        const LineArray alignedTemplate = core::transform(tmpl, imageTransform);
                         const auto [minimumTranslation, maximumTranslation] = minmaxTranslation(
                                 featuremap, alignedTemplate, rasterizeVector(alignment));
                         if (!std::isfinite(minimumTranslation) || !std::isfinite(maximumTranslation))
                             continue;
 
-                        workspace.transforms.push_back(transform);
+                        workspace.transforms.push_back(imageTransform);
                         workspace.alignedTemplates.push_back(alignedTemplate);
                         workspace.alignments.push_back(alignment);
                         workspace.zeroTranslations.push_back({Point2{0.f, 0.f}});
-                        workspace.provisional.push_back({seedIndex++});
+                        workspace.provisional.push_back({seedIndex++, scale, scaleCenter});
                     }
                 }
                 workspace.templateOffsets.push_back(workspace.provisional.size());
@@ -267,7 +294,11 @@ namespace openfdcm::matching
                 const bool duplicate = std::any_of(
                         workspace.distinctCandidates.begin(), workspace.distinctCandidates.end(),
                         [&](detail::ConsensusCandidate const& kept) {
-                            return similarPose(candidate.transform, kept.transform, translationTolerance);
+                            const float scaleDifference = std::abs(
+                                    workspace.provisional[candidate.provisionalIndex].scale
+                                    - workspace.provisional[kept.provisionalIndex].scale);
+                            return scaleDifference <= 0.02f &&
+                                   similarPose(candidate.transform, kept.transform, translationTolerance);
                         });
                 if (!duplicate)
                     workspace.distinctCandidates.push_back(candidate);
@@ -278,8 +309,10 @@ namespace openfdcm::matching
             for (std::size_t index = 0; index < count; ++index)
             {
                 const auto& candidate = workspace.distinctCandidates[index];
-                matches.emplace_back(
-                        static_cast<int>(templateIndex), candidate.score, candidate.transform);
+                const auto& provisional = workspace.provisional[candidate.provisionalIndex];
+                Match match{static_cast<int>(templateIndex), candidate.score, candidate.transform};
+                match.setImageTransform(candidate.transform, provisional.scale, provisional.scaleCenter);
+                matches.push_back(std::move(match));
             }
         }
 
@@ -302,7 +335,8 @@ namespace openfdcm::matching
             workspace.candidateTranslations.reserve(matches.size());
             for (const Match& match : matches)
             {
-                workspace.candidateTemplates.push_back(transform(templates[match.tmplIdx], match.transform));
+                workspace.candidateTemplates.push_back(
+                        transform(templates[match.tmplIdx], match.imageTransform()));
                 workspace.candidateTranslations.push_back({Point2{0.f, 0.f}});
             }
 
@@ -323,11 +357,15 @@ namespace openfdcm::matching
             workspace.currentTemplates.clear();
             workspace.currentTransforms.clear();
             workspace.currentScores.clear();
+            workspace.currentScales.clear();
+            workspace.currentScaleCenters.clear();
             for (const std::size_t index : workspace.selectedIndices)
             {
                 workspace.currentTemplates.push_back(workspace.candidateTemplates[index]);
-                workspace.currentTransforms.push_back(matches[index].transform);
+                workspace.currentTransforms.push_back(matches[index].imageTransform());
                 workspace.currentScores.push_back(matches[index].score);
+                workspace.currentScales.push_back(matches[index].scale);
+                workspace.currentScaleCenters.push_back(matches[index].scaleCenter);
             }
         }
 
@@ -417,9 +455,53 @@ namespace openfdcm::matching
             for (std::size_t owner = 0; owner < workspace.selectedIndices.size(); ++owner)
             {
                 Match& match = matches[workspace.selectedIndices[owner]];
-                match.transform = workspace.currentTransforms[owner];
+                match.setImageTransform(
+                        workspace.currentTransforms[owner], workspace.currentScales[owner],
+                        workspace.currentScaleCenters[owner]);
                 match.score = workspace.currentScores[owner];
             }
+        }
+    }
+
+    namespace
+    {
+        std::vector<Match> searchOnce(
+                const DefaultMatch& matcher,
+                const SearchStrategy& searcher,
+                const OptimizeStrategy& optimizer,
+                const FeatureMap& featuremap,
+                std::vector<LineArray> const& templates,
+                LineArray const& originalScene,
+                const bool useScaleHypotheses)
+        {
+            if (templates.empty() or originalScene.cols() == 0 or featuremap.getFeatureSize() == core::Size{0,0})
+                return {};
+
+            auto& workspace = detail::DefaultMatchAccess::workspace(matcher);
+            generateProvisionalHypotheses(
+                    searcher, featuremap, templates, originalScene, useScaleHypotheses, workspace);
+            if (workspace.provisional.empty())
+                return {};
+
+            const auto initialScores = evaluateInteger(
+                    featuremap, workspace.alignedTemplates, workspace.zeroTranslations);
+            shortlistProvisionalHypotheses(initialScores, templates, workspace);
+
+            const auto optimized = optimize(
+                    optimizer, workspace.selectedTemplates, workspace.selectedAlignments, featuremap);
+
+            buildFinalists(optimized, templates, workspace);
+            buildConsensusLines(workspace);
+            const auto lineScores = evaluateInteger(
+                    featuremap, workspace.consensusLines, workspace.consensusTranslations);
+
+            std::vector<Match> matches;
+            matches.reserve(templates.size() * maximumHypothesesPerTemplate);
+            for (std::size_t templateIndex = 0; templateIndex < templates.size(); ++templateIndex)
+                appendConsensusMatches(templateIndex, lineScores, templates, workspace, matches);
+
+            detail::refineMatchPoses(featuremap, templates, matches, workspace.refinement);
+            return matches;
         }
     }
 
@@ -431,32 +513,19 @@ namespace openfdcm::matching
                               std::vector<LineArray> const& templates,
                               LineArray const& originalScene)
     {
-        if (templates.empty() or originalScene.cols() == 0 or featuremap.getFeatureSize() == core::Size{0,0})
-            return {};
+        auto matches = searchOnce(
+                matcher, searcher, optimizer, featuremap, templates, originalScene, false);
+        // Symmetry-pruned, single-view models have no orientation diversity to
+        // disambiguate depth. Add a second, bounded scale pass for those models
+        // only; multi-view searches retain the legacy cost and results.
+        if (templates.size() != 1 || searcher.getScaleRange().isUnit())
+            return matches;
 
-        auto& workspace = detail::DefaultMatchAccess::workspace(matcher);
-        generateProvisionalHypotheses(searcher, featuremap, templates, originalScene, workspace);
-        if (workspace.provisional.empty())
-            return {};
-
-        const auto initialScores = evaluateInteger(
-                featuremap, workspace.alignedTemplates, workspace.zeroTranslations);
-        shortlistProvisionalHypotheses(initialScores, templates, workspace);
-
-        const auto optimized = optimize(
-                optimizer, workspace.selectedTemplates, workspace.selectedAlignments, featuremap);
-
-        buildFinalists(optimized, templates, workspace);
-        buildConsensusLines(workspace);
-        const auto lineScores = evaluateInteger(
-                featuremap, workspace.consensusLines, workspace.consensusTranslations);
-
-        std::vector<Match> matches;
-        matches.reserve(templates.size() * maximumHypothesesPerTemplate);
-        for (std::size_t templateIndex = 0; templateIndex < templates.size(); ++templateIndex)
-            appendConsensusMatches(templateIndex, lineScores, templates, workspace, matches);
-
-        detail::refineMatchPoses(featuremap, templates, matches, workspace.refinement);
+        auto scaledMatches = searchOnce(
+                matcher, searcher, optimizer, featuremap, templates, originalScene, true);
+        matches.insert(matches.end(),
+                       std::make_move_iterator(scaledMatches.begin()),
+                       std::make_move_iterator(scaledMatches.end()));
         return matches;
     }
 }
