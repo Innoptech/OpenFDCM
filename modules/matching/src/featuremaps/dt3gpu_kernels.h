@@ -60,10 +60,9 @@ namespace openfdcm::matching::detail
         float translationY;
     };
 
-    // The completed square-root EDT is returned in `transpose`; `data` is scratch.
+    // The completed square-root EDT is returned in `data` in original image layout.
     void gpuDistanceTransform(
             float* data,
-            float* transpose,
             const std::int64_t* seeds,
             std::size_t seedCount,
             int width,
@@ -71,8 +70,10 @@ namespace openfdcm::matching::detail
             int depth,
             int orientationBatch,
             int* envelopeIndices,
-            float* envelopeBoundaries);
+            float* envelopeBoundaries,
+            int* columnFlags);
 
+    // `steps` must point to device memory.
     void gpuPropagateOrientation(
             float* data,
             std::size_t imageSize,

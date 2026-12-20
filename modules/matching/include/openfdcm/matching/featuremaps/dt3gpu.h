@@ -37,6 +37,14 @@ namespace openfdcm::matching
         double lineIntegral{};
         double download{};
         double total{};
+
+        // Fine-grained construction timings. distanceTransform remains the
+        // complete distance-transform stage, including its host preparation.
+        double hostPreprocess{};
+        double hostRasterization{};
+        double hostToDevice{};
+        double deviceAllocation{};
+        double distanceTransformDevice{};
     };
 
     /**

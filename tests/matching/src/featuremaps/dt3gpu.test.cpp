@@ -34,6 +34,26 @@ SOFTWARE.
 using namespace openfdcm::core;
 using namespace openfdcm::matching;
 
+namespace
+{
+    void requireBitwiseEqual(const Dt3Cpu& expected, const Dt3Cpu& actual)
+    {
+        REQUIRE(allClose(expected.getSceneTranslation(), actual.getSceneTranslation()));
+        REQUIRE(allClose(expected.getFeatureSize(), actual.getFeatureSize()));
+        REQUIRE(expected.getDt3Map().size() == actual.getDt3Map().size());
+        auto expectedIt = expected.getDt3Map().begin();
+        auto actualIt = actual.getDt3Map().begin();
+        for (; expectedIt != expected.getDt3Map().end(); ++expectedIt, ++actualIt)
+        {
+            REQUIRE(expectedIt->first == actualIt->first);
+            REQUIRE(expectedIt->second.rows() == actualIt->second.rows());
+            REQUIRE(expectedIt->second.cols() == actualIt->second.cols());
+            REQUIRE(std::memcmp(expectedIt->second.data(), actualIt->second.data(),
+                                expectedIt->second.size() * sizeof(float)) == 0);
+        }
+    }
+}
+
 TEST_CASE("Dt3Gpu fixed-scene bitwise CPU equivalence")
 {
     const LineArray scene{
@@ -49,26 +69,33 @@ TEST_CASE("Dt3Gpu fixed-scene bitwise CPU equivalence")
     const Dt3Cpu sequential = buildGpuFeaturemap(scene, params, nullptr);
 
     for (const Dt3Cpu* actual : {&parallel, &sequential})
-    {
-        REQUIRE(allClose(expected.getSceneTranslation(), actual->getSceneTranslation()));
-        REQUIRE(allClose(expected.getFeatureSize(), actual->getFeatureSize()));
-        REQUIRE(expected.getDt3Map().size() == actual->getDt3Map().size());
-        auto expectedIt = expected.getDt3Map().begin();
-        auto actualIt = actual->getDt3Map().begin();
-        for (; expectedIt != expected.getDt3Map().end(); ++expectedIt, ++actualIt)
-        {
-            REQUIRE(expectedIt->first == actualIt->first);
-            REQUIRE(expectedIt->second.rows() == actualIt->second.rows());
-            REQUIRE(expectedIt->second.cols() == actualIt->second.cols());
-            REQUIRE(std::memcmp(expectedIt->second.data(), actualIt->second.data(),
-                                expectedIt->second.size() * sizeof(float)) == 0);
-        }
-    }
+        requireBitwiseEqual(expected, *actual);
     REQUIRE(profile.distanceTransform > 0.0);
+    REQUIRE(profile.hostPreprocess >= 0.0);
+    REQUIRE(profile.hostRasterization > 0.0);
+    REQUIRE(profile.hostToDevice > 0.0);
+    REQUIRE(profile.deviceAllocation > 0.0);
+    REQUIRE(profile.distanceTransformDevice > 0.0);
     REQUIRE(profile.orientationPropagation > 0.0);
     REQUIRE(profile.lineIntegral > 0.0);
     REQUIRE(profile.download > 0.0);
     REQUIRE(profile.total > 0.0);
+}
+
+TEST_CASE("Dt3Gpu sparse scenes and empty orientations match CPU bitwise")
+{
+    const std::vector<std::pair<LineArray, Dt3CpuParameters>> cases{
+            {LineArray{{1}, {2}, {9}, {2}}, Dt3CpuParameters{8, 5.f, 2.2f}},
+            {LineArray{{3}, {1}, {3}, {12}}, Dt3CpuParameters{7, 5.f, 1.5f}},
+            {LineArray{{0, 20, 3, 14}, {0, 1, 15, 4}, {4, 20, 3, 18}, {0, 21, 15, 9}},
+             Dt3CpuParameters{15, 5.f, 2.2f}}};
+
+    for (const auto& [scene, params] : cases)
+    {
+        const Dt3Cpu expected = buildCpuFeaturemap(scene, params, nullptr);
+        const Dt3Cpu actual = buildGpuFeaturemap(scene, params, nullptr);
+        requireBitwiseEqual(expected, actual);
+    }
 }
 
 TEST_CASE("Dt3Gpu empty scene")

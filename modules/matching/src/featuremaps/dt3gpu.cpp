@@ -297,6 +297,7 @@ namespace openfdcm::matching
             throw std::runtime_error("CUDA DT3: feature-map indices exceed the supported integer range");
 
         const auto distanceStart = Clock::now();
+        const double hostPreprocessMs = milliseconds(totalStart);
         std::vector<std::int64_t> seeds;
         const core::Box cropBox{0.f, static_cast<float>(width - 1), 0.f, static_cast<float>(height - 1)};
         for (std::size_t orientation = 0; orientation < depth; ++orientation)
@@ -318,37 +319,63 @@ namespace openfdcm::matching
             }
         }
 
+        const double hostRasterizationMs = milliseconds(distanceStart);
+
+        constexpr int batchLimit = 12;
+        const int orientationBatch = static_cast<int>(std::min<std::size_t>(batchLimit, depth));
+        const std::size_t batchColumns = checkedProduct(
+                static_cast<std::size_t>(orientationBatch), height, "CUDA DT3: workspace size overflow");
+        const std::size_t envelopeIndexCount = checkedProduct(
+                batchColumns, width, "CUDA DT3: workspace size overflow");
+        const std::size_t envelopeBoundaryCount = checkedProduct(
+                batchColumns, width + 1, "CUDA DT3: workspace size overflow");
+        if (envelopeIndexCount > std::numeric_limits<std::size_t>::max() - envelopeBoundaryCount)
+            throw std::runtime_error("CUDA DT3: workspace size overflow");
+        // The transpose allocation is idle during the EDT. Use it as the envelope
+        // workspace, growing it only when a small-depth map needs the extra room.
+        const std::size_t transposeStorageCount = std::max(
+                valueCount, envelopeIndexCount + envelopeBoundaryCount);
+
+        const auto mapAllocationStart = Clock::now();
         auto data = std::make_unique<DeviceBuffer<float>>(valueCount);
-        auto transpose = std::make_unique<DeviceBuffer<float>>(valueCount);
+        auto transpose = std::make_unique<DeviceBuffer<float>>(transposeStorageCount);
+        double deviceAllocationMs = milliseconds(mapAllocationStart);
+        double hostToDeviceMs = 0.0;
+        double distanceTransformDeviceMs = 0.0;
         {
+            const auto workspaceAllocationStart = Clock::now();
             DeviceBuffer<std::int64_t> deviceSeeds{seeds.size()};
+            DeviceBuffer<int> columnFlags{checkedProduct(depth, width, "CUDA DT3: column-flag size overflow")};
+            deviceAllocationMs += milliseconds(workspaceAllocationStart);
             if (!seeds.empty())
             {
+                const auto uploadStart = Clock::now();
                 checkCuda(cudaMemcpy(
                                   deviceSeeds.get(), seeds.data(), seeds.size() * sizeof(std::int64_t),
                                   cudaMemcpyHostToDevice),
                           "seed upload");
+                hostToDeviceMs += milliseconds(uploadStart);
             }
 
-            constexpr int batchLimit = 3;
-            const int orientationBatch = static_cast<int>(std::min<std::size_t>(batchLimit, depth));
-            const std::size_t batchColumns = checkedProduct(
-                    static_cast<std::size_t>(orientationBatch), height, "CUDA DT3: workspace size overflow");
-            const std::size_t envelopeIndexCount = std::max(
-                    checkedProduct(batchColumns, width, "CUDA DT3: workspace size overflow"),
-                    checkedProduct(depth, width, "CUDA DT3: workspace size overflow"));
-            const std::size_t envelopeBoundaryCount = checkedProduct(
-                    batchColumns, width + 1, "CUDA DT3: workspace size overflow");
-            DeviceBuffer<int> envelopeIndices{envelopeIndexCount};
-            DeviceBuffer<float> envelopeBoundaries{envelopeBoundaryCount};
-
+            static_assert(sizeof(float) == sizeof(int));
+            auto* envelopeIndices = reinterpret_cast<int*>(transpose->get());
+            auto* envelopeBoundaries = transpose->get() + envelopeIndexCount;
+            const auto deviceDistanceStart = Clock::now();
             detail::gpuDistanceTransform(
-                    data->get(), transpose->get(), deviceSeeds.get(), seeds.size(),
+                    data->get(), deviceSeeds.get(), seeds.size(),
                     static_cast<int>(width), static_cast<int>(height), static_cast<int>(depth),
-                    orientationBatch, envelopeIndices.get(), envelopeBoundaries.get());
+                    orientationBatch, envelopeIndices, envelopeBoundaries, columnFlags.get());
+            distanceTransformDeviceMs = milliseconds(deviceDistanceStart);
         }
         if (profile)
+        {
+            profile->hostPreprocess = hostPreprocessMs;
+            profile->hostRasterization = hostRasterizationMs;
+            profile->hostToDevice = hostToDeviceMs;
+            profile->deviceAllocation = deviceAllocationMs;
+            profile->distanceTransformDevice = distanceTransformDeviceMs;
             profile->distanceTransform = milliseconds(distanceStart);
+        }
 
         const auto propagationStart = Clock::now();
         std::vector<detail::GpuPropagationStep> steps;
@@ -368,7 +395,16 @@ namespace openfdcm::matching
         };
         recordSteps(0, forwardEnd, 1);
         recordSteps(m, backwardEnd, -1);
-        detail::gpuPropagateOrientation(transpose->get(), imageSize, steps.data(), steps.size());
+        const auto propagationAllocationStart = Clock::now();
+        DeviceBuffer<detail::GpuPropagationStep> deviceSteps{steps.size()};
+        deviceAllocationMs += milliseconds(propagationAllocationStart);
+        const auto propagationUploadStart = Clock::now();
+        checkCuda(cudaMemcpy(
+                          deviceSteps.get(), steps.data(), steps.size() * sizeof(detail::GpuPropagationStep),
+                          cudaMemcpyHostToDevice),
+                  "orientation-propagation parameter upload");
+        hostToDeviceMs += milliseconds(propagationUploadStart);
+        detail::gpuPropagateOrientation(data->get(), imageSize, deviceSteps.get(), steps.size());
         if (profile)
             profile->orientationPropagation = milliseconds(propagationStart);
 
@@ -380,11 +416,15 @@ namespace openfdcm::matching
             const core::Point2 raster = core::rasterizeVector(core::Point2{std::cos(angle), std::sin(angle)});
             lineParams.push_back({raster.x(), raster.y()});
         }
+        const auto lineAllocationStart = Clock::now();
         DeviceBuffer<detail::GpuLineIntegralParams> deviceLineParams{lineParams.size()};
+        deviceAllocationMs += milliseconds(lineAllocationStart);
+        const auto lineUploadStart = Clock::now();
         checkCuda(cudaMemcpy(
                           deviceLineParams.get(), lineParams.data(), lineParams.size() * sizeof(detail::GpuLineIntegralParams),
                           cudaMemcpyHostToDevice),
                   "line-integral parameter upload");
+        hostToDeviceMs += milliseconds(lineUploadStart);
         detail::gpuLineIntegral(
                 data->get(), transpose->get(), static_cast<int>(width), static_cast<int>(height),
                 static_cast<int>(depth), deviceLineParams.get());
@@ -403,6 +443,8 @@ namespace openfdcm::matching
 
         if (profile)
         {
+            profile->hostToDevice = hostToDeviceMs;
+            profile->deviceAllocation = deviceAllocationMs;
             profile->download = 0.0;
             profile->total = milliseconds(totalStart);
         }
