@@ -25,6 +25,7 @@ SOFTWARE.
 #ifndef OPENFDCM_DEFAULTMATCH_H
 #define OPENFDCM_DEFAULTMATCH_H
 #include "openfdcm/matching/matchstrategy.h"
+#include "openfdcm/matching/matchstrategies/poserefinement.h"
 
 namespace openfdcm::matching
 {
@@ -45,27 +46,6 @@ namespace openfdcm::matching
             std::size_t seedIndex{};
             float score{};
         };
-
-        struct PoseRefinementWorkspace
-        {
-            std::vector<core::LineArray> candidateTemplates;
-            std::vector<std::vector<core::Point2>> candidateTranslations;
-            std::vector<core::Mat23> candidateTransforms;
-            std::vector<std::size_t> candidateOwners;
-            std::vector<std::size_t> selectedIndices;
-            std::vector<core::LineArray> currentTemplates;
-            std::vector<core::Mat23> currentTransforms;
-            std::vector<float> currentScores;
-            std::vector<float> currentScales;
-            std::vector<core::Point2> currentScaleCenters;
-        };
-
-        /// Rescore all matches bilinearly, then refine the best four poses.
-        void refineMatchPoses(
-                const FeatureMap& featuremap,
-                const std::vector<core::LineArray>& templates,
-                std::vector<Match>& matches,
-                PoseRefinementWorkspace& workspace);
 
         /// Reusable host storage owned by a match strategy. Copying the strategy
         /// copies this storage, preserving value semantics and thread independence.

@@ -199,4 +199,36 @@ TEST_CASE("EdgeMaskGpu DefaultMatch matches CPU results", "[EdgeMaskGpu]")
         REQUIRE(allClose(expected[index].transform, actual[index].transform, 1e-5, 1e-5));
     }
 }
+
+TEST_CASE("EdgeMaskGpu pose refinement matches CPU results", "[EdgeMaskGpu]")
+{
+    // An outline without rotational symmetry, seen rotated and shifted by a
+    // sub-pixel amount: the refinement must move in rotation and translation.
+    const LineArray tmpl = tests::createAsymmetricOutline(4.f);
+    const Point2 center{120.f, 90.f};
+    const Mat23 scenePose = tests::makeRotationAbout(0.6f * M_PIf / 180.f, center, Point2{80.4f, 109.7f});
+    const auto mask = rasterizeGpuMask(transform(tmpl, scenePose), Size{400, 400});
+    const EdgeMaskParameters parameters{20.f, 0.5f};
+    const FeatureMap cpu = buildCpuEdgeMaskFeaturemap(mask, parameters);
+    const FeatureMap gpu = buildGpuEdgeMaskFeaturemapResident(mask, parameters);
+    REQUIRE(refinesRotation(cpu));
+    REQUIRE(refinesRotation(gpu));
+
+    std::vector<Match> expected;
+    for (const float angle : {-0.5f, 0.f, 1.5f})
+        expected.emplace_back(0, 0.f, tests::makeRotationAbout(
+                angle * M_PIf / 180.f, center, Point2{80.f, 110.f}));
+    std::vector<Match> actual = expected;
+    const std::vector<Match> unrefined = expected;
+    detail::PoseRefinementWorkspace workspace;
+    detail::refineMatchPoses(cpu, {tmpl}, expected, workspace);
+    detail::refineMatchPoses(gpu, {tmpl}, actual, workspace);
+
+    for (std::size_t index = 0; index < expected.size(); ++index)
+    {
+        REQUIRE(expected[index].transform != unrefined[index].transform);
+        REQUIRE(actual[index].score == Catch::Approx(expected[index].score).margin(1e-4).epsilon(1e-6));
+        REQUIRE(allClose(expected[index].transform, actual[index].transform, 1e-5, 1e-5));
+    }
+}
 #endif

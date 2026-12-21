@@ -75,6 +75,8 @@ TEST_CASE("Dt3Gpu resident evaluation matches CPU scores")
     REQUIRE(allClose(cpu.getFeatureSize(), gpu.getFeatureSize()));
     REQUIRE(gpu.prefersBatchedEvaluation());
     REQUIRE(FeatureMap{gpu}.prefersBatchedEvaluation());
+    REQUIRE_FALSE(refinesRotation(gpu));
+    REQUIRE_FALSE(refinesRotation(FeatureMap{gpu}));
     std::size_t expectedBytes = 0;
     for (const auto& [angle, image] : cpu.getDt3Map())
         expectedBytes += image.size() * sizeof(float);

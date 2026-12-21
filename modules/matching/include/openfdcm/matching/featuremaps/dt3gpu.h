@@ -121,6 +121,16 @@ namespace openfdcm::matching
         return featuremap.prefersBatchedEvaluation();
     }
 
+    /// DT3 scores each template line on the orientation channel nearest its
+    /// direction: the score steps as a rotating line changes channel, so it is not
+    /// an objective for a continuous rotation. Pose refinement keeps the rotation.
+    template<>
+    [[nodiscard]] inline bool refinesRotation<Dt3Gpu>(const Dt3Gpu& featuremap) noexcept
+    {
+        (void)featuremap;
+        return false;
+    }
+
     template<>
     std::array<float, 2>
     minmaxTranslation<Dt3Gpu>(const Dt3Gpu& featuremap, const core::LineArray& tmpl,

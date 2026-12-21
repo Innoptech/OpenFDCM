@@ -85,6 +85,40 @@ namespace tests
         }
         return linearray;
     }
+
+    /**
+     * Closed L-shaped outline without rotational symmetry, so that its pose,
+     * including the in-plane rotation, has a single best fit on its own edge mask.
+     *
+     * @param scale The size multiplier of the outline.
+     * @return openfdcm::core::LineArray Six segments spanning (60 x 45) * scale pixels from the origin.
+     */
+    inline openfdcm::core::LineArray createAsymmetricOutline(const float scale = 1.f) {
+        const Eigen::Matrix<float, 2, 6> corners{
+                {0.f, 60.f, 60.f, 25.f, 25.f, 0.f},
+                {0.f, 0.f, 20.f, 20.f, 45.f, 45.f}};
+        openfdcm::core::LineArray outline(4, corners.cols());
+        for (Eigen::Index corner = 0; corner < corners.cols(); ++corner)
+            outline.col(corner) << scale * corners.col(corner), scale * corners.col((corner + 1) % corners.cols());
+        return outline;
+    }
+
+    /**
+     * Rigid image-plane transform that rotates about a fixed point.
+     *
+     * @param angle The rotation angle in radians.
+     * @param fixedPoint The point, in source coordinates, around which to rotate.
+     * @param translation The translation applied after the rotation.
+     * @return openfdcm::core::Mat23 The transform mapping fixedPoint to fixedPoint + translation.
+     */
+    inline openfdcm::core::Mat23 makeRotationAbout(
+            const float angle, const openfdcm::core::Point2& fixedPoint,
+            const openfdcm::core::Point2& translation) {
+        openfdcm::core::Mat23 transform{};
+        transform.block<2, 2>(0, 0) = makeRotation(angle);
+        transform.block<2, 1>(0, 2) = fixedPoint + translation - transform.block<2, 2>(0, 0) * fixedPoint;
+        return transform;
+    }
 }
 
 

@@ -78,6 +78,24 @@ namespace openfdcm::matching {
         return false;
     }
 
+    /**
+     * @brief Indicate whether evaluate() is a sound objective for refining an in-plane rotation
+     *
+     * True (the default) when the score varies continuously as a template rotates,
+     * as a distance sampled along the template does. A map whose score quantises
+     * line orientation opts out: below one orientation step its preferred angle is
+     * a quantisation artefact, and pose refinement then keeps the searched rotation.
+     * @tparam T The specialized featuremap type
+     * @param featuremap The given featuremap
+     * @return True when pose refinement may refine the in-plane rotation on this map
+     */
+    template<IsFeatureMapInstance T>
+    [[nodiscard]] inline bool refinesRotation(const T& featuremap) noexcept
+    {
+        (void)featuremap;
+        return true;
+    }
+
 
     namespace detail
     {
@@ -94,6 +112,7 @@ namespace openfdcm::matching {
                     const std::vector<core::LineArray>& templates,
                     const std::vector<std::vector<core::Point2>>& translations) const = 0;
             [[nodiscard]] virtual bool prefersBatchedEvaluation() const noexcept = 0;
+            [[nodiscard]] virtual bool refinesRotation() const noexcept = 0;
         };
 
         template<IsFeatureMapInstance T>
@@ -131,6 +150,11 @@ namespace openfdcm::matching {
             [[nodiscard]] bool prefersBatchedEvaluation() const noexcept final
             {
                 return openfdcm::matching::prefersBatchedEvaluation(object);
+            }
+
+            [[nodiscard]] bool refinesRotation() const noexcept final
+            {
+                return openfdcm::matching::refinesRotation(object);
             }
 
             T object;
@@ -177,6 +201,13 @@ namespace openfdcm::matching {
         [[nodiscard]] bool prefersBatchedEvaluation() const noexcept
         {
             return pimpl->prefersBatchedEvaluation();
+        }
+
+        /// True when evaluate() varies continuously with template rotation, so
+        /// that pose refinement may refine the in-plane rotation on this map.
+        [[nodiscard]] bool refinesRotation() const noexcept
+        {
+            return pimpl->refinesRotation();
         }
     };
 
@@ -240,6 +271,16 @@ namespace openfdcm::matching {
     [[nodiscard]] inline bool prefersBatchedEvaluation(const FeatureMap& featuremap) noexcept
     {
         return featuremap.prefersBatchedEvaluation();
+    }
+
+    /**
+     * @brief Indicate whether pose refinement may refine the in-plane rotation on this map
+     * @param featuremap The given featuremap
+     * @return True when evaluate() varies continuously with template rotation
+     */
+    [[nodiscard]] inline bool refinesRotation(const FeatureMap& featuremap) noexcept
+    {
+        return featuremap.refinesRotation();
     }
 
 } //namespace openfdcm::matching
